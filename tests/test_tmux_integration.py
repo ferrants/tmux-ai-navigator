@@ -365,6 +365,9 @@ class TmuxIntegration(unittest.TestCase):
                 return pid
             except (OSError, ValueError):
                 return None
+        # the watcher the plugin tests started (it runs with notifications off too) would
+        # deliver these events as well
+        subprocess.run([bin_, "-L", SOCK, "watch", "--stop"], check=True, env=self.env)
         try:
             subprocess.run(start, check=True, env=self.env)
             first = wait_for(watcher_pid)
