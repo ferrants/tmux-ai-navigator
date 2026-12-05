@@ -237,15 +237,25 @@ def resume_session(tmux, disc, rost, rec, client, fallback_session=None, cli=Fal
         if running and running.in_tmux:
             tmux.jump(client, running.tmux_session_id, running.window_id, running.pane_id)
             return 0
-        if running:
-            raise TmuxError(f"{rec.get('title') or rec['id']} is already running outside tmux (pid {running.pid})")
+        name = rec.get("title") or rec["id"]
+        pid = running.pid if running else resume.running_elsewhere(rec)
+        if pid:
+            raise TmuxError(f"{name} is already running outside this tmux (pid {pid})")
         why = roster.resumable(rec)
         if why:
-            raise TmuxError(f"can't resume {rec.get('title') or rec['id']}: {why}")
+            raise TmuxError(f"can't resume {name}: {why}")
         flags = tmux_option(tmux, resume.FLAG_OPTIONS.get(rec["kind"], ""))
-        sid, wid, pane = resume.launch(tmux, rec, flags, fallback_session)
+        k, at = roster.key(rec["kind"], rec["id"]), time.time()
         with rost.update() as d:
-            roster.mark_resuming(d, roster.key(rec["kind"], rec["id"]))
+            why = roster.reserve(d, k, at)
+        if why:
+            raise TmuxError(f"not resuming {name}: {why}")
+        try:
+            sid, wid, pane = resume.launch(tmux, rec, flags, fallback_session)
+        except (TmuxError, ValueError):
+            with rost.update() as d:
+                roster.release(d, k, at)
+            raise
         try:
             tmux.jump(client, sid, wid, pane)
         except TmuxError:  # no client to switch (e.g. run from a script): it's open, that's enough

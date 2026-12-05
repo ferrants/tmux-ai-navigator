@@ -38,6 +38,7 @@ EXITED_KEEP_S = 7 * 86400
 MAX_EXITED = 200
 MAX_STOPPED = 200
 ASLEEP = ("stopped", "hibernated")
+RESUME_GUARD_S = 60.0   # a resume started this recently is still starting: don't launch another
 
 
 def key(kind, session_id):
@@ -222,6 +223,27 @@ def mark_resuming(d, k, now=None):
     r = d["sessions"].get(k)
     if r:
         r["resuming_at"] = now or time.time()
+
+
+def reserve(d, k, now=None):
+    """Claim a record for resuming: "" if it's ours to launch now, else why not (a resume of
+    it started moments ago and the agent may still be starting)."""
+    now = now or time.time()
+    r = d["sessions"].get(k)
+    if not r:
+        return "it's no longer in the list"
+    at = r.get("resuming_at")
+    if isinstance(at, (int, float)) and 0 <= now - at < RESUME_GUARD_S:
+        return f"it's already starting (resumed {int(now - at)}s ago); try again in a minute if it didn't"
+    r["resuming_at"] = now
+    return ""
+
+
+def release(d, k, at):
+    """Undo reserve() after a launch that failed."""
+    r = d["sessions"].get(k)
+    if r and r.get("resuming_at") == at:
+        r["resuming_at"] = None
 
 
 def forget(d, k):

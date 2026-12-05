@@ -24,7 +24,7 @@ HELP = "enter jump · type to search · ↑↓ move · ⇥ tabs · ^s group · ^
 ASLEEP_HELP = "enter resume · ^x forget · type to search · ↑↓ move · ⇥ tabs · esc clear/quit"
 ASLEEP_SCOPE = {"kind": "asleep", "value": "", "label": "asleep"}
 ASLEEP_TITLES = {"resuming": "RESUMING", "stopped": "TMUX STOPPED", "hibernated": "HIBERNATED"}
-RESUMING_S = 120   # a resumed session not seen running after this is offered again
+RESUMING_S = 60    # a resumed session not seen running after this is offered again (roster.RESUME_GUARD_S)
 CONFIRM_S = 3.0    # the second ^x has to come this soon
 
 # Tokyo Night (night), as the nearest xterm-256 colors; -1/None = terminal default
@@ -552,8 +552,7 @@ class Picker:
         ago = fmt_age(a.age(now))
         group = asleep_group(a, now)
         if group == "resuming":
-            lines.append((f"resuming · started {fmt_age(now - r['resuming_at'])} ago · enter to try again",
-                          self.c["busy"]))
+            lines.append((f"resuming · started {fmt_age(now - r['resuming_at'])} ago", self.c["busy"]))
         elif group == "hibernated":
             lines.append((f"z hibernated {ago} ago", self.c["dim"]))
         else:

@@ -280,7 +280,10 @@ class Watcher:
         cur = snapshot(self.disc.files.read())
         cur.update(self.codex_snapshot(now))
         cur.update(self.grok_snapshot(now))
-        if self.prev is not None and self.opts.get("notify", "").strip() != "off":
+        off = self.opts.get("notify", "").strip() == "off"
+        if off:
+            self.pending = {}  # turned off while something was queued: that stays quiet too
+        if self.prev is not None and not off:
             wanted = {e.strip() for e in self.opts.get("notify-on", "").split(",")}
             try:
                 delay = max(0.0, float(self.opts.get("notify-delay") or 0))

@@ -127,6 +127,16 @@ class ObserveTests(unittest.TestCase):
             roster.settle(self.d, self.alive, now=1000 * day)
         self.assertEqual(sorted(self.d["sessions"]), ["claude:e0", "claude:e1", "claude:h", "claude:t0", "claude:t1"])
 
+    def test_reserve_blocks_a_second_launch(self):
+        roster.observe(self.d, SERVER, seen(agent("s1")), now=100)
+        roster.settle(self.d, Table({}), now=110)
+        self.assertEqual(roster.reserve(self.d, "claude:s1", now=200), "")
+        self.assertIn("already starting", roster.reserve(self.d, "claude:s1", now=210))
+        roster.release(self.d, "claude:s1", 200)  # the launch failed
+        self.assertEqual(roster.reserve(self.d, "claude:s1", now=215), "")
+        self.assertEqual(roster.reserve(self.d, "claude:s1", now=215 + roster.RESUME_GUARD_S), "")
+        self.assertIn("no longer", roster.reserve(self.d, "claude:nope", now=300))
+
     def test_asleep_skips_running_and_sorts_newest_first(self):
         for sid, at in (("a", 10), ("b", 30), ("c", 20)):
             self.d["sessions"][f"claude:{sid}"] = {"kind": "claude", "id": sid, "state": "stopped", "ended_at": at}
@@ -224,6 +234,17 @@ class WatcherTests(unittest.TestCase):
         now[0] += 5
         w.step()
         self.assertEqual(sent, [])
+        # turned off while a notification was waiting out its delay: it's dropped
+        w.opts = dict(w.opts, notify="tmux")
+        files[0]["status"] = "busy"
+        w.step()
+        files[0]["status"] = "idle"
+        w.step()
+        self.assertTrue(w.pending)
+        w.opts = dict(w.opts, notify="off")
+        now[0] += 5
+        w.step()
+        self.assertEqual((sent, w.pending), ([], {}))
 
 
 class FakeTmux:
@@ -280,7 +301,31 @@ class CodexCertaintyTests(unittest.TestCase):
         sure = set()
         got = codex.match(sessions, threads, sure)
         self.assertEqual(len(got), 5)
-        self.assertEqual(sure, {1, 2, 3})  # two TUIs in /two: a guess either way
+        self.assertEqual(sure, {1, 2})  # by folder and time it's a guess, even with one candidate
+
+
+class RunningElsewhereTests(unittest.TestCase):
+    def test_codex_and_grok_outside_tmux(self):
+        root = tempfile.mkdtemp()
+        os.makedirs(os.path.join(root, "self"))  # looks like /proc
+        for pid, comm, argv in ((10, "codex", ["codex", "resume", "0199a1b2-0000-7000-8000-000000000001"]),
+                                (11, "grok", ["grok"])):
+            os.makedirs(os.path.join(root, str(pid)))
+            with open(os.path.join(root, str(pid), "stat"), "w") as f:
+                f.write(f"{pid} ({comm}) S 1 " + " ".join(["0"] * 17) + " 555 0 0\n")
+            with open(os.path.join(root, str(pid), "comm"), "w") as f:
+                f.write(comm + "\n")
+            with open(os.path.join(root, str(pid), "cmdline"), "w") as f:
+                f.write("\0".join(argv) + "\0")
+        home = tempfile.mkdtemp()
+        with open(os.path.join(home, "active_sessions.json"), "w") as f:
+            f.write('[{"session_id": "g1", "pid": 11, "pid_start": 555}]')
+        with mock.patch.dict(os.environ, {"GROK_HOME": home}):
+            self.assertEqual(resume.running_elsewhere({"kind": "grok", "id": "g1"}, root), 11)
+            self.assertIsNone(resume.running_elsewhere({"kind": "grok", "id": "g2"}, root))
+        self.assertEqual(resume.running_elsewhere({"kind": "codex", "id": "0199a1b2-0000-7000-8000-000000000001"},
+                                                  root), 10)
+        self.assertIsNone(resume.running_elsewhere({"kind": "codex", "id": "other"}, root))
 
 
 class AsleepItemsTests(unittest.TestCase):

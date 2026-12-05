@@ -7,6 +7,8 @@ options, e.g. `set -g @ainav-resume-claude-flags '--dangerously-skip-permissions
 """
 import shlex
 
+from . import codex, grok
+from . import proc as procmod
 from .tmux import SEP, TmuxError
 
 COMMANDS = {"claude": ["claude", "--resume"], "codex": ["codex", "resume"], "grok": ["grok", "--resume"]}
@@ -23,6 +25,24 @@ def command(rec, flags=""):
         parts.append(flags.strip())  # the user's own option, as they wrote it
     parts.append(shlex.quote(rec["id"]))
     return f"cd -- {shlex.quote(rec['cwd'])} && " + " ".join(parts)
+
+
+def running_elsewhere(rec, proc=procmod.PROC):
+    """pid of a Codex or grok process (in tmux or not) that already has this session open,
+    else None. (Claude's are found from its session files, which cover every process.)"""
+    table = procmod.snapshot(proc)
+    if rec["kind"] == "grok":
+        for r in grok.ActiveSessions().rows():
+            info = table.info(r["pid"])
+            # the start token is exact on Linux; elsewhere (macOS) a live pid has to do
+            if r["session_id"] == rec["id"] and info and (not info[1].isdigit()
+                                                         or str(r.get("pid_start")) == info[1]):
+                return r["pid"]
+    elif rec["kind"] == "codex":
+        for pid, argv in procmod.processes_named("codex", proc):
+            if codex.resume_id(argv) == rec["id"] and table.info(pid):
+                return pid
+    return None
 
 
 def find_session(tmux, name):

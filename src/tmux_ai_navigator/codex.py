@@ -188,8 +188,8 @@ def match(sessions, threads, sure=None):
     A conversation name in the title is the best evidence, then an explicit resume id, then
     the latest conversation in the TUI's folder that was active since the TUI started.
     sure: a set that gets the pids whose match leaves no doubt (a unique name in the folder,
-    the resume id, or the only TUI and the only candidate thread in a folder), as opposed
-    to a best guess; only those are safe to resume later.
+    or the resume id), as opposed to a guess by folder and time (another Codex, `codex exec`
+    say, may have made that thread); only those are safe to resume later.
     """
     out, used = {}, set()
     sure = set() if sure is None else sure
@@ -210,9 +210,6 @@ def match(sessions, threads, sure=None):
     for s in sessions:
         if s["pid"] not in out and s.get("resume") in by_id and s["resume"] not in used:
             take(s, by_id[s["resume"]], True)
-    folders = {}
-    for s in sessions:
-        folders[s["cwd"]] = folders.get(s["cwd"], 0) + 1
     # newest TUIs pick first: an older TUI in the same folder is the one that went quiet
     for s in sorted(sessions, key=lambda s: -(s.get("start") or 0)):
         if s["pid"] in out:
@@ -220,7 +217,7 @@ def match(sessions, threads, sure=None):
         cands = [t for t in threads if t["id"] not in used and (t.get("cwd") or "") == s["cwd"]
                  and t["updated"] >= (s.get("start") or 0) - 5]
         if cands:
-            take(s, max(cands, key=lambda t: t["updated"]), len(cands) == 1 and folders[s["cwd"]] == 1)
+            take(s, max(cands, key=lambda t: t["updated"]), False)
     return out
 
 

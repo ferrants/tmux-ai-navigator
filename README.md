@@ -203,7 +203,9 @@ they show up in the picker's **asleep** tab after tmux starts again:
 A session you quit yourself while tmux keeps running isn't offered. Agents stopping in the
 minute before tmux does count as stopped with it, since that's how shutdowns go. Only
 sessions whose conversation is known for certain are recorded: Codex panes matched by a
-guess (see [Codex](#codex)) and TUIs that were never prompted are left out.
+guess (by folder and time rather than by name or `codex resume <id>`, see [Codex](#codex)) and
+TUIs that were never prompted are left out. A session that is already running, in tmux or
+not, isn't started a second time.
 
 To resume with your usual flags, set them per agent (they're added to the command as written):
 
