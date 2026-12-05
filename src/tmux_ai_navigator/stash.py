@@ -19,7 +19,6 @@ import json
 import os
 import shutil
 import stat
-import sys
 import time
 
 from . import claude, codex, grok
@@ -87,19 +86,18 @@ def tree_size(p):
 
 
 def rmtree(p):
-    """Remove a copy, including read-only folders in it (copies keep the originals' modes)."""
-    def fix(func, path, _):
-        try:
-            os.chmod(os.path.dirname(path), 0o700)
-            if os.path.isdir(path) and not os.path.islink(path):
-                os.chmod(path, 0o700)
-            func(path)
-        except OSError:
-            pass
-    if sys.version_info >= (3, 12):
-        shutil.rmtree(p, onexc=fix)
-    else:
-        shutil.rmtree(p, onerror=fix)
+    """Remove a copy, including read-only folders in it (copies keep the originals' modes):
+    folders inside it are made writable first (links aren't followed), then it's removed."""
+    if not os.path.isdir(p) or os.path.islink(p):
+        return
+    for d, dirs, _ in os.walk(p):
+        for x in [d] + [os.path.join(d, n) for n in dirs]:
+            try:
+                if not os.path.islink(x):
+                    os.chmod(x, 0o700)
+            except OSError:
+                pass
+    shutil.rmtree(p, ignore_errors=True)
 
 
 def generations(d):
@@ -213,15 +211,18 @@ def put_back(copy, dest, done, notes):
         if not os.path.lexists(dest):
             try:
                 os.mkdir(dest, 0o700)
+                os.chmod(dest, 0o700)  # whatever the umask: its contents go in next
                 made = True
             except FileExistsError:  # made meanwhile: fine if it's a real folder
                 if os.path.islink(dest) or not os.path.isdir(dest):
                     notes.append(f"{dest} isn't a plain folder any more; left it alone")
                     return
-        for n in sorted(os.listdir(copy)):
-            put_back(os.path.join(copy, n), os.path.join(dest, n), done, notes)
-        if made:  # as it was, not as the umask says; last, in case that's read-only
-            os.chmod(dest, stat.S_IMODE(os.stat(copy).st_mode))
+        try:
+            for n in sorted(os.listdir(copy)):
+                put_back(os.path.join(copy, n), os.path.join(dest, n), done, notes)
+        finally:
+            if made:  # as it was, not as the umask says; last, in case that's read-only
+                os.chmod(dest, stat.S_IMODE(os.stat(copy).st_mode))
         return
     if os.path.lexists(dest):
         if os.path.isfile(dest) and not os.path.islink(dest) and os.path.getsize(dest) < os.path.getsize(copy):
@@ -235,11 +236,15 @@ def put_back(copy, dest, done, notes):
         except FileExistsError:
             notes.append(f"{dest} appeared while restoring; kept it")
             return
-        except OSError:  # no hard links here (exFAT, some network filesystems): check, then rename
-            if os.path.lexists(dest):
+        except OSError:  # no hard links here (exFAT, some network filesystems)
+            try:
+                out = open(dest, "xb")  # still never replaces: creating it fails if it exists
+            except FileExistsError:
                 notes.append(f"{dest} appeared while restoring; kept it")
                 return
-            os.rename(tmp, dest)
+            with out, open(tmp, "rb") as src:
+                shutil.copyfileobj(src, out)
+            shutil.copystat(tmp, dest)
     finally:
         try:
             os.remove(tmp)
