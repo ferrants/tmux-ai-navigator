@@ -74,35 +74,48 @@ def hibernate(disc, rost, pid, session_id, kill=os.kill, timeout=STOP_WAIT_S):
     rec = seen.get(k)
     if not rec:
         raise HibernateError(f"not hibernating {a.title}: it can't be recorded for resuming")
-    try:
-        stash.save(dict(rec, state="live"))  # a safety copy before stopping it
-    except stash.StashError as e:
-        raise HibernateError(f"not hibernating {a.title}: {e}")
     server = roster.this_server(disc.tmux, table)
     if not server:
         raise HibernateError("can't tell which tmux server this is")
+    try:
+        safety = stash.save(dict(rec, state="live"))  # a safety copy before stopping it
+    except stash.StashError as e:
+        raise HibernateError(f"not hibernating {a.title}: {e}")
     with rost.update() as d:
-        roster.upsert(d, server, k, rec)["hibernating_at"] = time.time()
-    # last look: still the same process?
-    info = procmod.snapshot(disc.proc).info(pid)
-    stopped = False
-    if info and info[1] == token:
-        try:
-            kill(pid, signal.SIGTERM)
-            stopped = wait_exit(pid, token, disc.proc, timeout)
-        except OSError:
-            stopped = not procmod.snapshot(disc.proc).info(pid)
-    else:
-        stopped = True  # it exited by itself meanwhile
-    if not stopped:
+        r = roster.upsert(d, server, k, rec)
+        r["hibernating_at"], r["stash"] = time.time(), safety
+
+    def unmark():
         with rost.update() as d:
             if k in d["sessions"]:
                 d["sessions"][k]["hibernating_at"] = None
+
+    # last look, after the copy: still the same idle agent with the same conversation?
+    try:
+        again = next((x for x in disc.agents(record_seen=False, strict=True)
+                      if x.pid == pid and x.session_id == session_id), None)
+        table = procmod.snapshot(disc.proc)
+        why = check(again, table) if again else "it's no longer running, or switched conversations"
+        info = table.info(pid)
+        if not why and not (info and info[1] == token):
+            why = "it's no longer the same process"
+    except Exception as e:  # tmux busy: don't stop anything on a guess
+        why = f"couldn't look again ({e})"
+    if why:
+        unmark()
+        raise HibernateError(f"not hibernating {a.title}: {why}")
+    try:
+        kill(pid, signal.SIGTERM)
+        stopped = wait_exit(pid, token, disc.proc, timeout)
+    except OSError:
+        stopped = not procmod.snapshot(disc.proc).info(pid)
+    if not stopped:
+        unmark()
         raise HibernateError(f"{a.title} didn't stop within {int(timeout)}s; it's still running")
     try:
         path = stash.save(dict(rec, state="hibernated"))
     except stash.StashError:
-        path = stash.path(a.kind, a.session_id)  # the safety copy from before stays
+        path = safety  # the safety copy from before stays
     with rost.update() as d:
         roster.hibernated(d, k, path)
     return a.title

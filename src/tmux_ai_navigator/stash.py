@@ -2,7 +2,7 @@
 them (Claude deletes transcripts after `cleanupPeriodDays`, grok idle sessions after
 `storage.cleanup_ttl_days`; Codex rollouts get archived or deleted by hand).
 
-~/.local/share/tmux-ai-navigator/stash/<kind>/<session id>/
+~/.local/share/tmux-ai-navigator/stash/<kind>/<session id>/g-<time ns>/
   manifest.json   {kind, id, stashed_at, items: [{name, src, dir, size}]}
   <name>...       the copies
 
@@ -10,9 +10,10 @@ What gets copied: Claude's transcript and the folder next to it with the same na
 (subagent transcripts, tool results), Codex's rollout file, grok's session folder. Only paths
 inside the agent's own data folder, and symlinks are copied as links, never followed.
 
-A new copy is made next to the old one and swapped in when complete, so a failed copy leaves
-the previous one. Restoring puts back only what's missing; a file that exists is left alone
-(the agent's copy is the one it was using) and reported if it's smaller than the backup.
+Each copy is a new generation (g-<time>/, its manifest written last); older generations are
+removed only once the new one is complete, so there's always a complete copy. Restoring puts
+back only what's missing, file by file; a file that exists is left alone (the agent's copy is
+the one it was using) and reported if it's smaller than the backup.
 """
 import json
 import os
@@ -83,16 +84,38 @@ def tree_size(p):
     return total
 
 
+def generations(d):
+    """Complete copies in a stash folder, newest first: g-<time ns> folders with a manifest
+    (written last, so a copy that was cut short has none)."""
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return []
+    gens = [n for n in names if n.startswith("g-") and n[2:].isdigit()
+            and os.path.isfile(os.path.join(d, n, "manifest.json"))]
+    return [os.path.join(d, n) for n in sorted(gens, key=lambda n: -int(n[2:]))]
+
+
+def current(kind, session_id, base=None):
+    """The newest complete copy, or None."""
+    try:
+        gens = generations(path(kind, session_id, base))
+    except StashError:
+        return None
+    return gens[0] if gens else None
+
+
 def save(rec, base=None, now=None):
-    """Copy the record's files into its stash (replacing an older copy). Returns the path."""
+    """Copy the record's files into a new generation of its stash; older ones are removed once
+    it's complete, so there's always a complete copy. Returns the stash folder."""
     srcs = sources(rec)
     dest = path(rec["kind"], rec["id"], base)
-    os.makedirs(os.path.dirname(dest), exist_ok=True)
-    tmp = f"{dest}.new-{os.getpid()}"
-    shutil.rmtree(tmp, ignore_errors=True)
-    os.makedirs(tmp, mode=0o700)
+    os.makedirs(dest, mode=0o700, exist_ok=True)
+    gen = os.path.join(dest, f"g-{time.time_ns()}")
+    tmp = f"{gen}.tmp"
     items = []
     try:
+        os.makedirs(tmp, mode=0o700)
         for i, src in enumerate(srcs):
             name = f"{i}-{os.path.basename(src.rstrip(os.sep))}"
             target = os.path.join(tmp, name)
@@ -104,25 +127,39 @@ def save(rec, base=None, now=None):
         with open(os.path.join(tmp, "manifest.json"), "w") as f:
             json.dump({"kind": rec["kind"], "id": rec["id"], "cwd": rec.get("cwd"),
                        "stashed_at": now or time.time(), "items": items}, f)
+        os.rename(tmp, gen)
     except (OSError, shutil.Error) as e:
         shutil.rmtree(tmp, ignore_errors=True)
         raise StashError(f"couldn't copy it: {e}")
-    old = f"{dest}.old-{os.getpid()}"
-    if os.path.exists(dest):
-        os.replace(dest, old)
-    os.replace(tmp, dest)
-    shutil.rmtree(old, ignore_errors=True)
+    mine = int(os.path.basename(gen)[2:])
+    for n in os.listdir(dest):
+        p = os.path.join(dest, n)
+        older = n.startswith("g-") and n[2:].isdigit() and int(n[2:]) < mine
+        abandoned = n.endswith(".tmp") and stale(p)  # a copy that was cut short long ago
+        if older or abandoned:
+            shutil.rmtree(p, ignore_errors=True)
     return dest
 
 
-def manifest(kind, session_id, base=None):
+def stale(p, age=3600):
     try:
-        with open(os.path.join(path(kind, session_id, base), "manifest.json")) as f:
+        return time.time() - os.stat(p).st_mtime > age
+    except OSError:
+        return False
+
+
+def manifest(kind, session_id, base=None):
+    gen = current(kind, session_id, base)
+    if not gen:
+        return None
+    try:
+        with open(os.path.join(gen, "manifest.json")) as f:
             m = json.load(f)
-    except (OSError, ValueError, StashError):
+    except (OSError, ValueError):
         return None
     if not (isinstance(m, dict) and isinstance(m.get("items"), list)):
         return None
+    m["dir"] = gen
     return m
 
 
@@ -137,28 +174,53 @@ def has_main(rec, base=None):
     return bool(m and any(i.get("src") == rec.get("files") for i in m["items"]))
 
 
+def put_back(copy, dest, done, notes):
+    """Copy what's missing from `copy` (a file, link or folder) to `dest`, file by file; never
+    replaces anything. A file is copied under a temporary name and then renamed, so a failed
+    copy leaves nothing half-written behind."""
+    if os.path.islink(copy):
+        if not os.path.lexists(dest):
+            os.symlink(os.readlink(copy), dest)
+            done.append(dest)
+        return
+    if os.path.isdir(copy):
+        if os.path.lexists(dest) and not os.path.isdir(dest):
+            notes.append(f"{dest} isn't a folder any more; left it alone")
+            return
+        os.makedirs(dest, exist_ok=True)
+        for n in sorted(os.listdir(copy)):
+            put_back(os.path.join(copy, n), os.path.join(dest, n), done, notes)
+        return
+    if os.path.lexists(dest):
+        if os.path.isfile(dest) and os.path.getsize(dest) < os.path.getsize(copy):
+            notes.append(f"{dest} is smaller than its backup; kept the existing file")
+        return
+    tmp = f"{dest}.ainav-restore-{os.getpid()}"
+    try:
+        shutil.copy2(copy, tmp)
+        os.rename(tmp, dest)
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+    done.append(dest)
+
+
 def restore(rec, base=None):
     """Put back what the agent lost. Returns (restored paths, notes about files left alone)."""
     m = manifest(rec["kind"], rec["id"], base)
     if not m:
         return [], []
-    d = path(rec["kind"], rec["id"], base)
     done, notes = [], []
     for item in m["items"]:
-        src, copy = item.get("src"), os.path.join(d, str(item.get("name")))
-        if not (isinstance(src, str) and os.path.exists(copy)) or not inside(src, rec["kind"]):
-            continue
-        if os.path.lexists(src):
-            if not item.get("dir") and os.path.isfile(src) and os.path.getsize(src) < os.path.getsize(copy):
-                notes.append(f"{src} is smaller than its backup; kept the existing file")
+        src, copy = item.get("src"), os.path.join(m["dir"], str(item.get("name")))
+        if not (isinstance(src, str) and os.path.lexists(copy)) or not inside(src, rec["kind"]):
             continue
         try:
             os.makedirs(os.path.dirname(src), exist_ok=True)
-            if item.get("dir"):
-                shutil.copytree(copy, src, symlinks=True)
-            else:
-                shutil.copy2(copy, src)
-            done.append(src)
+            put_back(copy, src, done, notes)
         except (OSError, shutil.Error) as e:
             raise StashError(f"couldn't put back {src}: {e}")
     return done, notes

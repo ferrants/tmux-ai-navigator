@@ -41,6 +41,7 @@ EXITED_KEEP_S = 7 * 86400
 MAX_EXITED = 200
 MAX_STOPPED = 200
 ASLEEP = ("stopped", "hibernated")
+HIBERNATE_MARK_S = 120.0  # how long a hibernation in progress may take before its mark expires
 RESUME_GUARD_S = 60.0   # a resume started this recently is still starting: don't launch another
 
 
@@ -183,8 +184,12 @@ def upsert(d, server, k, fields, now=None):
     if not r:
         r = d["sessions"][k] = {"first_seen": now}
     r.update(fields)
+    # a hibernation in progress keeps its mark while the agent shuts down; hibernate.py clears
+    # it when it's done or gives up, and an old mark (that run was killed) expires
+    mark = r.get("hibernating_at")
+    keep = isinstance(mark, (int, float)) and now - mark < HIBERNATE_MARK_S
     r.update(state="live", server=server["key"], last_seen=now, gone_at=None, ended_at=None,
-             resuming_at=None, hibernating_at=None)
+             resuming_at=None, hibernating_at=mark if keep else None)
     return r
 
 

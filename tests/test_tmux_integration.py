@@ -3,6 +3,7 @@
 Starts a fake "agent" process inside a pane, writes a matching Claude session file, and
 checks discovery, the picker window toggle, and switching an attached client to the agent.
 """
+import glob
 import json
 import os
 import re
@@ -546,7 +547,7 @@ class ResumeIntegration(unittest.TestCase):
                                   timeout=0.2))
         rec = self.roster()[f"claude:{self.sid}"]
         self.assertEqual(rec["state"], "hibernated")
-        self.assertTrue(os.path.exists(os.path.join(rec["stash"], "manifest.json")))
+        self.assertTrue(glob.glob(os.path.join(rec["stash"], "g-*", "manifest.json")))
         # Claude's cleanup removes the transcript; resuming puts it back first
         transcript = rec["files"]
         os.remove(transcript)
