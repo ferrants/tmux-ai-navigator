@@ -237,14 +237,18 @@ def put_back(copy, dest, done, notes):
             notes.append(f"{dest} appeared while restoring; kept it")
             return
         except OSError:  # no hard links here (exFAT, some network filesystems)
-            try:
-                out = open(dest, "xb")  # still never replaces: creating it fails if it exists
+            try:  # still never replaces (creating it fails if it exists), and private until done
+                fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             except FileExistsError:
                 notes.append(f"{dest} appeared while restoring; kept it")
                 return
-            with out, open(tmp, "rb") as src:
-                shutil.copyfileobj(src, out)
-            shutil.copystat(tmp, dest)
+            try:
+                with os.fdopen(fd, "wb") as out, open(tmp, "rb") as src:
+                    shutil.copyfileobj(src, out)
+                shutil.copystat(tmp, dest)
+            except OSError:
+                os.remove(dest)  # ours and incomplete: don't let it block the next try
+                raise
     finally:
         try:
             os.remove(tmp)

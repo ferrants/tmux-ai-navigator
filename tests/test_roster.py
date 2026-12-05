@@ -412,8 +412,14 @@ class StashTests(unittest.TestCase):
         os.chmod(os.path.join(side, "subagents"), 0o700)
         os.remove(self.main)
         with mock.patch.object(os, "link", side_effect=PermissionError("no hard links")):
-            done, _ = stash.restore(self.rec, self.base)  # falls back to rename
+            with mock.patch.object(stash.shutil, "copyfileobj", side_effect=OSError("disk full")):
+                with self.assertRaises(stash.StashError):
+                    stash.restore(self.rec, self.base)
+            self.assertFalse(os.path.exists(self.main))  # nothing half-written left behind
+            done, _ = stash.restore(self.rec, self.base)  # falls back to an exclusive create
         self.assertEqual(done, [self.main])
+        with open(self.main) as f:
+            self.assertEqual(f.read(), "short\n")
         elsewhere = tempfile.mkdtemp()
         sh.rmtree(os.path.join(side, "subagents"))
         os.symlink(elsewhere, os.path.join(side, "subagents"))
