@@ -18,6 +18,7 @@ the one it was using) and reported if it's smaller than the backup.
 import json
 import os
 import shutil
+import stat
 import time
 
 from . import claude, codex, grok
@@ -99,10 +100,14 @@ def generations(d):
 def current(kind, session_id, base=None):
     """The newest complete copy, or None."""
     try:
-        gens = generations(path(kind, session_id, base))
+        d = path(kind, session_id, base)
     except StashError:
         return None
-    return gens[0] if gens else None
+    gens = generations(d)
+    if gens:
+        return gens[0]
+    # the first layout (never released): the copy right in the session folder
+    return d if os.path.isfile(os.path.join(d, "manifest.json")) else None
 
 
 def save(rec, base=None, now=None):
@@ -184,27 +189,32 @@ def put_back(copy, dest, done, notes):
             done.append(dest)
         return
     if os.path.isdir(copy):
-        if os.path.lexists(dest) and not os.path.isdir(dest):
-            notes.append(f"{dest} isn't a folder any more; left it alone")
+        if os.path.islink(dest) or (os.path.lexists(dest) and not os.path.isdir(dest)):
+            notes.append(f"{dest} isn't a plain folder any more; left it alone")  # never write through a link
             return
-        os.makedirs(dest, exist_ok=True)
+        if not os.path.lexists(dest):
+            os.mkdir(dest, 0o700)
+            os.chmod(dest, stat.S_IMODE(os.stat(copy).st_mode))  # as it was, not as the umask says
         for n in sorted(os.listdir(copy)):
             put_back(os.path.join(copy, n), os.path.join(dest, n), done, notes)
         return
     if os.path.lexists(dest):
-        if os.path.isfile(dest) and os.path.getsize(dest) < os.path.getsize(copy):
+        if os.path.isfile(dest) and not os.path.islink(dest) and os.path.getsize(dest) < os.path.getsize(copy):
             notes.append(f"{dest} is smaller than its backup; kept the existing file")
         return
     tmp = f"{dest}.ainav-restore-{os.getpid()}"
     try:
         shutil.copy2(copy, tmp)
-        os.rename(tmp, dest)
-    except OSError:
+        try:
+            os.link(tmp, dest)  # fails if something made dest meanwhile: that one wins
+        except FileExistsError:
+            notes.append(f"{dest} appeared while restoring; kept it")
+            return
+    finally:
         try:
             os.remove(tmp)
         except OSError:
             pass
-        raise
     done.append(dest)
 
 

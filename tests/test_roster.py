@@ -394,6 +394,20 @@ class StashTests(unittest.TestCase):
         done, _ = stash.restore(self.rec, self.base)
         self.assertEqual(done, [os.path.join(self.main[:-6], "subagents", "a.jsonl")])
         self.assertEqual([n for n in os.listdir(os.path.join(self.main[:-6], "subagents"))], ["a.jsonl"])
+        # a folder that comes back gets its old permissions; a linked folder isn't written through
+        import shutil as sh
+        side = self.main[:-6]
+        os.chmod(os.path.join(side, "subagents"), 0o700)
+        stash.save(self.rec, self.base)
+        sh.rmtree(side)
+        stash.restore(self.rec, self.base)
+        self.assertEqual(os.stat(os.path.join(side, "subagents")).st_mode & 0o777, 0o700)
+        elsewhere = tempfile.mkdtemp()
+        sh.rmtree(os.path.join(side, "subagents"))
+        os.symlink(elsewhere, os.path.join(side, "subagents"))
+        done, notes = stash.restore(self.rec, self.base)
+        self.assertEqual((done, os.listdir(elsewhere)), ([], []))
+        self.assertIn("isn't a plain folder", notes[0])
         stash.remove("claude", "s1", self.base)
         self.assertIsNone(stash.manifest("claude", "s1", self.base))
 
