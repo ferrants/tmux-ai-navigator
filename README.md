@@ -205,7 +205,8 @@ minute before tmux does count as stopped with it, since that's how shutdowns go.
 sessions whose conversation is known for certain are recorded: Codex panes matched by a
 guess (by folder and time rather than by name or `codex resume <id>`, see [Codex](#codex)) and
 TUIs that were never prompted are left out. A session that is already running, in tmux or
-not, isn't started a second time.
+not, isn't started a second time. (Outside tmux, a Codex session is only recognized if it was
+started with `codex resume <id>`, not from Codex's own picker or `--last`.)
 
 To resume with your usual flags, set them per agent (they're added to the command as written):
 

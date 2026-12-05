@@ -130,12 +130,13 @@ class ObserveTests(unittest.TestCase):
     def test_reserve_blocks_a_second_launch(self):
         roster.observe(self.d, SERVER, seen(agent("s1")), now=100)
         roster.settle(self.d, Table({}), now=110)
-        self.assertEqual(roster.reserve(self.d, "claude:s1", now=200), "")
-        self.assertIn("already starting", roster.reserve(self.d, "claude:s1", now=210))
+        self.assertEqual(roster.reserve(self.d, "claude:s1", now=200), ("", 200))
+        self.assertIn("already starting", roster.reserve(self.d, "claude:s1", now=210)[0])
+        self.assertIn("already starting", roster.reserve(self.d, "claude:s1", now=199)[0])  # clocks disagree
         roster.release(self.d, "claude:s1", 200)  # the launch failed
-        self.assertEqual(roster.reserve(self.d, "claude:s1", now=215), "")
-        self.assertEqual(roster.reserve(self.d, "claude:s1", now=215 + roster.RESUME_GUARD_S), "")
-        self.assertIn("no longer", roster.reserve(self.d, "claude:nope", now=300))
+        self.assertEqual(roster.reserve(self.d, "claude:s1", now=215), ("", 215))
+        self.assertEqual(roster.reserve(self.d, "claude:s1", now=215 + roster.RESUME_GUARD_S)[0], "")
+        self.assertIn("no longer", roster.reserve(self.d, "claude:nope", now=300)[0])
 
     def test_asleep_skips_running_and_sorts_newest_first(self):
         for sid, at in (("a", 10), ("b", 30), ("c", 20)):
@@ -322,6 +323,9 @@ class RunningElsewhereTests(unittest.TestCase):
             f.write('[{"session_id": "g1", "pid": 11, "pid_start": 555}]')
         with mock.patch.dict(os.environ, {"GROK_HOME": home}):
             self.assertEqual(resume.running_elsewhere({"kind": "grok", "id": "g1"}, root), 11)
+            with open(os.path.join(home, "active_sessions.json"), "w") as f:  # pid reused since
+                f.write('[{"session_id": "g1", "pid": 11, "pid_start": 554}]')
+            self.assertIsNone(resume.running_elsewhere({"kind": "grok", "id": "g1"}, root))
             self.assertIsNone(resume.running_elsewhere({"kind": "grok", "id": "g2"}, root))
         self.assertEqual(resume.running_elsewhere({"kind": "codex", "id": "0199a1b2-0000-7000-8000-000000000001"},
                                                   root), 10)

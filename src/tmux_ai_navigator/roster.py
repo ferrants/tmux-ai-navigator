@@ -226,17 +226,17 @@ def mark_resuming(d, k, now=None):
 
 
 def reserve(d, k, now=None):
-    """Claim a record for resuming: "" if it's ours to launch now, else why not (a resume of
-    it started moments ago and the agent may still be starting)."""
+    """Claim a record for resuming (call under the roster lock, with the time taken there):
+    (why not, or "" if it's ours to launch, the reservation time for release())."""
     now = now or time.time()
     r = d["sessions"].get(k)
     if not r:
-        return "it's no longer in the list"
+        return "it's no longer in the list", None
     at = r.get("resuming_at")
-    if isinstance(at, (int, float)) and 0 <= now - at < RESUME_GUARD_S:
-        return f"it's already starting (resumed {int(now - at)}s ago); try again in a minute if it didn't"
+    if isinstance(at, (int, float)) and now - at < RESUME_GUARD_S:
+        return f"it's already starting (resumed {max(0, int(now - at))}s ago); try again in a minute if it didn't", None
     r["resuming_at"] = now
-    return ""
+    return "", now
 
 
 def release(d, k, at):

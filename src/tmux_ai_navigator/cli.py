@@ -245,9 +245,9 @@ def resume_session(tmux, disc, rost, rec, client, fallback_session=None, cli=Fal
         if why:
             raise TmuxError(f"can't resume {name}: {why}")
         flags = tmux_option(tmux, resume.FLAG_OPTIONS.get(rec["kind"], ""))
-        k, at = roster.key(rec["kind"], rec["id"]), time.time()
+        k = roster.key(rec["kind"], rec["id"])
         with rost.update() as d:
-            why = roster.reserve(d, k, at)
+            why, at = roster.reserve(d, k)
         if why:
             raise TmuxError(f"not resuming {name}: {why}")
         try:

@@ -32,13 +32,18 @@ def running_elsewhere(rec, proc=procmod.PROC):
     else None. (Claude's are found from its session files, which cover every process.)"""
     table = procmod.snapshot(proc)
     if rec["kind"] == "grok":
-        for r in grok.ActiveSessions().rows():
-            info = table.info(r["pid"])
-            # the start token is exact on Linux; elsewhere (macOS) a live pid has to do
-            if r["session_id"] == rec["id"] and info and (not info[1].isdigit()
-                                                         or str(r.get("pid_start")) == info[1]):
-                return r["pid"]
+        # matched as discovery does: grok's registry by pid and start, else its open files
+        registry = grok.ActiveSessions()
+        for pid, _ in procmod.processes_matching(grok.is_name, proc):
+            info = table.info(pid)
+            if not info:
+                continue
+            found = registry.lookup(pid, info[1], procmod.start_epoch(info[1], proc))
+            sid = found[0] if found else grok.open_session(pid, proc)
+            if sid == rec["id"]:
+                return pid
     elif rec["kind"] == "codex":
+        # only `codex resume <id>` says which conversation it has (not its picker or --last)
         for pid, argv in procmod.processes_named("codex", proc):
             if codex.resume_id(argv) == rec["id"] and table.info(pid):
                 return pid
