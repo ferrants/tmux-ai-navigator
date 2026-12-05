@@ -233,7 +233,8 @@ def reserve(d, k, now=None):
     if not r:
         return "it's no longer in the list", None
     at = r.get("resuming_at")
-    if isinstance(at, (int, float)) and now - at < RESUME_GUARD_S:
+    # a reservation a little in the future is another caller's clock; far off, a clock reset
+    if isinstance(at, (int, float)) and -RESUME_GUARD_S < now - at < RESUME_GUARD_S:
         return f"it's already starting (resumed {max(0, int(now - at))}s ago); try again in a minute if it didn't", None
     r["resuming_at"] = now
     return "", now

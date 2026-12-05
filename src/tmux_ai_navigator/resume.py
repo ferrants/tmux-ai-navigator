@@ -34,7 +34,7 @@ def running_elsewhere(rec, proc=procmod.PROC):
     if rec["kind"] == "grok":
         # matched as discovery does: grok's registry by pid and start, else its open files
         registry = grok.ActiveSessions()
-        for pid, _ in procmod.processes_matching(grok.is_name, proc):
+        for pid, _, _ in procmod.processes_matching(grok.is_name, proc):
             info = table.info(pid)
             if not info:
                 continue

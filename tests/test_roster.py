@@ -137,6 +137,7 @@ class ObserveTests(unittest.TestCase):
         self.assertEqual(roster.reserve(self.d, "claude:s1", now=215), ("", 215))
         self.assertEqual(roster.reserve(self.d, "claude:s1", now=215 + roster.RESUME_GUARD_S)[0], "")
         self.assertIn("no longer", roster.reserve(self.d, "claude:nope", now=300)[0])
+        self.assertEqual(roster.reserve(self.d, "claude:s1", now=10)[0], "")  # the clock was set back
 
     def test_asleep_skips_running_and_sorts_newest_first(self):
         for sid, at in (("a", 10), ("b", 30), ("c", 20)):
