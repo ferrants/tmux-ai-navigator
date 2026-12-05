@@ -21,6 +21,11 @@ BADGE_COLORS = {"warn": "err", "info": "accent", "dim": "dim"}
 MEMORY_HIGH = 2 * 2 ** 30  # an agent's memory is shown in orange from here
 
 HELP = "enter jump · type to search · ↑↓ move · ⇥ tabs · ^s group · ^l later · ^t pin · esc clear/quit"
+ASLEEP_HELP = "enter resume · ^x forget · type to search · ↑↓ move · ⇥ tabs · esc clear/quit"
+ASLEEP_SCOPE = {"kind": "asleep", "value": "", "label": "asleep"}
+ASLEEP_TITLES = {"resuming": "RESUMING", "stopped": "TMUX STOPPED", "hibernated": "HIBERNATED"}
+RESUMING_S = 120   # a resumed session not seen running after this is offered again
+CONFIRM_S = 3.0    # the second ^x has to come this soon
 
 # Tokyo Night (night), as the nearest xterm-256 colors; -1/None = terminal default
 TOKYO_NIGHT = {
@@ -175,6 +180,30 @@ def build_items(agents, query, scope, mode, show_older, now=None, text=None):
     return items, shown
 
 
+def build_asleep(sleeping, query, now=None, text=None):
+    """Display items for the asleep tab: sessions being resumed, then those stopped with tmux,
+    then hibernated ones, newest first."""
+    now = now or time.time()
+    shown = [a for a in sleeping if matches(a, query, text(a) if text and query.strip() else "")]
+    groups = {k: [] for k in ASLEEP_TITLES}
+    for a in shown:
+        groups[asleep_group(a, now)].append(a)
+    items = []
+    for k, title in ASLEEP_TITLES.items():
+        if groups[k]:
+            items.append(("header", k, title, len(groups[k])))
+            items += [("agent", a) for a in sorted(groups[k], key=lambda a: -(a.since or 0))]
+    return items, shown
+
+
+def asleep_group(a, now):
+    r = a.asleep or {}
+    at = r.get("resuming_at")
+    if isinstance(at, (int, float)) and 0 <= now - at < RESUMING_S:
+        return "resuming"
+    return "hibernated" if r.get("state") == "hibernated" else "stopped"
+
+
 def item_key(it):
     return agent_key(it[1]) if it[0] == "agent" else OLDER if it[0] == "more" else None
 
@@ -214,8 +243,14 @@ class Picker:
     show_older = tab_property("show_older")
 
     def __init__(self, load, here_pane=None, toggle_later=None, summarize=None, warning=None,
-                 scopes=None, back=None, default_tab="all", previous=None, toggle_pin=None, memory=False):
+                 scopes=None, back=None, default_tab="all", previous=None, toggle_pin=None, memory=False,
+                 asleep=None, forget=None, resumable=None):
         self.load = load                # () -> list[Agent]
+        self.asleep_cb = asleep         # () -> list[Agent] of sessions that aren't running (roster.py)
+        self.forget_cb = forget         # agent -> forgets an asleep session
+        self.resumable = resumable or (lambda rec: "")  # record -> why it can't be resumed, or ""
+        self.sleeping = []
+        self.confirm = None             # (action, row key, time) waiting for the second ^x
         self.memory = memory            # a memory column (@ainav-memory)
         self.toggle_later_cb = toggle_later
         self.toggle_pin_cb = toggle_pin
@@ -226,6 +261,8 @@ class Picker:
         self.shown = []
         self.mode_idx = 0
         self.tabs = [Tab(s) for s in (scopes or [dict(views.ALL)])]
+        if asleep:
+            self.tabs.append(Tab(dict(ASLEEP_SCOPE)))
         kinds = [t.scope["kind"] for t in self.tabs]
         self.tab_idx = kinds.index(default_tab) if default_tab in kinds else 0
         if back:  # a recent view to come back to: first tab, and where we open
@@ -242,6 +279,10 @@ class Picker:
     def tab(self):
         return self.tabs[self.tab_idx]
 
+    @property
+    def in_asleep(self):
+        return self.tab.scope["kind"] == "asleep"
+
     def preview_text(self, a):
         """The preview's prompt and reply, so search finds what the right pane shows."""
         try:
@@ -253,6 +294,12 @@ class Picker:
     def refresh(self):
         try:
             self.agents = self.load()
+            if self.asleep_cb:
+                live = {a.session_id for a in self.agents}
+                self.sleeping = [a for a in self.asleep_cb() if a.session_id not in live]
+                for t in self.tabs:
+                    if t.scope["kind"] == "asleep":
+                        t.scope["label"] = f"asleep {len(self.sleeping)}" if self.sleeping else "asleep"
             if self.previous_cb and self.previous is None:
                 self.previous = self.previous_cb(self.agents) or ""
             self.error = (self.warning() if self.warning else "") or ""
@@ -294,6 +341,10 @@ class Picker:
 
     def icon(self, a, c=None):
         c = c or self.c
+        if a.asleep:
+            if asleep_group(a, time.time()) == "resuming":
+                return SPINNER[int(time.time() * 4) % len(SPINNER)], c["busy"]
+            return "z", c["dim"]
         if a.status == "waiting":
             return "◉", c["wait"] | curses.A_BOLD
         if a.done:
@@ -399,6 +450,8 @@ class Picker:
                                  ("today", "today", self.c["text"]), ("older", "older", self.c["dim"])):
             if counts.get(key):
                 parts.append((f"{counts[key]} {label}", attr))
+        if self.sleeping and not self.in_asleep:
+            parts.append((f"{len(self.sleeping)} asleep", self.c["dim"]))
         total = sum(width(p) for p, _ in parts) + 3 * max(0, len(parts) - 1)
         x = w - total - 1
         if x > 3 + width(self.query) + 4:  # counts on the search line, when they fit
@@ -415,16 +468,27 @@ class Picker:
         home = os.path.expanduser("~")
         cwd = "~" + a.cwd[len(home):] if a.cwd.startswith(home) else a.cwd
         lines.append((cwd + (f" · {a.branch}" if a.branch else ""), self.c["dim"]))
-        loc = f"{a.location} {clean(a.window_name or '')}  ·  {a.pane_id or '-'}"
-        if a.other_sessions:
+        if a.asleep:
+            self.asleep_lines(a, lines, now)
+            loc = None
+        else:
+            loc = f"{a.location} {clean(a.window_name or '')}  ·  {a.pane_id or '-'}"
+        if loc is None:
+            pass
+        elif a.other_sessions:
             loc += f"  ·  also in {', '.join(a.other_sessions)}"
-        if a.pane_id and a.pane_id == self.here:
+        if loc is None:
+            pass
+        elif a.pane_id and a.pane_id == self.here:
             loc += "  ·  ▸ you're here"
         elif a.pane_id and a.pane_id == self.previous:
             loc += "  ·  ↩ prefix A goes here"
-        lines.append((loc, self.c["dim"]))
+        if loc is not None:
+            lines.append((loc, self.c["dim"]))
         age = fmt_age(a.age(now))
-        if a.status == "waiting":
+        if a.asleep:
+            st = None
+        elif a.status == "waiting":
             st, attr = f"◉ waiting for you · {age}", self.c["wait"] | curses.A_BOLD
         elif a.done:
             st, attr = f"✓ finished {age} ago", self.c["done"] | curses.A_BOLD
@@ -432,11 +496,12 @@ class Picker:
             st, attr = f"working · {age}", self.c["busy"]
         else:
             st, attr = f"idle · {age}", self.c["dim"]
-        if a.later:
-            st += "  ⚑ later"
-        if a.pinned:
-            st += "  pinned"
-        lines.append((st, attr))
+        if st is not None:
+            if a.later:
+                st += "  ⚑ later"
+            if a.pinned:
+                st += "  pinned"
+            lines.append((st, attr))
         if self.memory and a.memory:
             m = a.memory
             text = f"memory {fmt_bytes(m['rss'])}"
@@ -478,6 +543,27 @@ class Picker:
             segs = line if isinstance(line, list) else [line]
             self.put_segments(y + i, x, w, self.highlight(segs, *terms))
 
+    def asleep_lines(self, a, lines, now):
+        """Preview lines for a session that isn't running: where it was, what happened, whether
+        it can come back."""
+        r = a.asleep
+        where = " ".join(x for x in (r.get("tmux_session") or "", clean(r.get("window_name") or "")) if x)
+        lines.append((f"was in {where}" if where else "wasn't in a named tmux session", self.c["dim"]))
+        ago = fmt_age(a.age(now))
+        group = asleep_group(a, now)
+        if group == "resuming":
+            lines.append((f"resuming · started {fmt_age(now - r['resuming_at'])} ago · enter to try again",
+                          self.c["busy"]))
+        elif group == "hibernated":
+            lines.append((f"z hibernated {ago} ago", self.c["dim"]))
+        else:
+            lines.append((f"z tmux stopped while it was running · {ago} ago", self.c["dim"]))
+        why = self.resumable(r)
+        if why:
+            lines.append((f"can't resume: {why}", self.c["err"]))
+        else:
+            lines.append(("enter: resume it in a new window · ^x: forget it", self.c["muted"]))
+
     def md_attr(self, style):
         c = self.c
         return {"text": c["muted"], "bold": c["text"] | curses.A_BOLD, "em": c["muted"] | ITALIC,
@@ -517,7 +603,7 @@ class Picker:
         h, w = scr.getmaxyx()
         scr.erase()
         counts = {}
-        for a in self.shown:
+        for a in ([] if self.in_asleep else self.shown):
             k = a.section(now)
             counts[k] = counts.get(k, 0) + 1
         self.draw_header(w, counts)
@@ -548,7 +634,9 @@ class Picker:
             else:
                 self.draw_row(y, 0, list_w, it, self.top + i == sel, now, win_w)
         if not items:
-            if self.query:
+            if self.in_asleep and not self.query:
+                msg = "nothing asleep · sessions running when tmux stops show up here, ready to resume"
+            elif self.query:
                 msg = "no agents match"
             elif self.agents and self.tab.scope["kind"] != "all":
                 msg = f"nothing in {self.tab.label(40)} · ⇥ for other tabs"
@@ -566,7 +654,7 @@ class Picker:
             self.put(y0, 0, "─" * (w - 1), self.c["line"])
             self.draw_preview(chosen, 1, y0 + 1, w - 2, bottom_h - 1, now)
 
-        foot = self.error or self.flash or HELP
+        foot = self.error or self.flash or (ASLEEP_HELP if self.in_asleep else HELP)
         self.put(h - 1, 1, fit(foot, w - 2), self.c["err"] if self.error else self.c["dim"])
         self.put(1, 1, "›", self.c["prompt"] | curses.A_BOLD)
         if self.query:
@@ -595,8 +683,11 @@ class Picker:
         last = time.time()
         while True:
             now = time.time()
-            items, self.shown = build_items(self.agents, self.query, self.tab.scope,
-                                            MODES[self.mode_idx], self.show_older, now, self.preview_text)
+            if self.in_asleep:
+                items, self.shown = build_asleep(self.sleeping, self.query, now, self.preview_text)
+            else:
+                items, self.shown = build_items(self.agents, self.query, self.tab.scope,
+                                                MODES[self.mode_idx], self.show_older, now, self.preview_text)
             selectable = [i for i, it in enumerate(items) if it[0] != "header"]
             keys = [item_key(items[i]) for i in selectable]
             if self.sel_key not in keys:
@@ -615,6 +706,7 @@ class Picker:
             if k is None:
                 continue
             self.flash = ""
+            confirm, self.confirm = self.confirm, None  # any other key cancels a pending ^x
             pos = keys.index(self.sel_key) if self.sel_key in keys else 0
             move, reset = 0, False
             if k == "\x1b":
@@ -629,6 +721,12 @@ class Picker:
                 if items[sel][0] == "more":
                     self.show_older = True
                     continue
+                if items[sel][1].asleep:
+                    why = self.resumable(items[sel][1].asleep)
+                    if why:
+                        self.flash = f"can't resume: {why}"
+                        continue
+                    return items[sel][1]
                 self.view = views.snapshot(self.tab.scope, self.query, MODES[self.mode_idx],
                                            self.show_older, views.next_key(keys, self.sel_key))
                 return items[sel][1]
@@ -651,19 +749,32 @@ class Picker:
             elif k == "\x13":
                 self.mode_idx, reset = (self.mode_idx + 1) % len(MODES), True
             elif k == "\x0c":
-                if sel is not None and items[sel][0] == "agent" and self.toggle_later_cb:
+                if sel is not None and items[sel][0] == "agent" and self.toggle_later_cb and not items[sel][1].asleep:
                     a = items[sel][1]
                     on = self.toggle_later_cb(a)
                     self.flash = f"{'flagged' if on else 'unflagged'} for later: {a.title}"
                     self.refresh()
                     last = time.time()
             elif k == "\x14":
-                if sel is not None and items[sel][0] == "agent" and self.toggle_pin_cb:
+                if sel is not None and items[sel][0] == "agent" and self.toggle_pin_cb and not items[sel][1].asleep:
                     a = items[sel][1]
                     on = self.toggle_pin_cb(a)
                     self.flash = f"{'pinned' if on else 'unpinned'}: {a.title}"
                     self.refresh()
                     last = time.time()
+            elif k == "\x18":
+                if sel is not None and items[sel][0] == "agent":
+                    a = items[sel][1]
+                    if a.asleep and self.forget_cb:
+                        row = item_key(items[sel])
+                        if confirm and confirm[:2] == ("forget", row) and time.time() - confirm[2] < CONFIRM_S:
+                            self.forget_cb(a)
+                            self.flash = f"forgot: {a.title}"
+                            self.refresh()
+                            last = time.time()
+                        else:
+                            self.confirm = ("forget", row, time.time())
+                            self.flash = f"^x again to forget {a.title} (it stays on disk; only this list forgets it)"
             elif k in (curses.KEY_BACKSPACE, "\x7f", "\x08"):
                 self.query, reset = self.query[:-1], True
             elif k == "\x15":
@@ -698,7 +809,9 @@ def upgrade_term():
 
 def pick(load, here_pane=None, toggle_later=None, summarize=None, warning=None, **tabs):
     """Run the picker; returns (agent or None, view to save as the back view or None).
-    tabs: scopes, back, default_tab, previous, toggle_pin, memory (see Picker)."""
+    The agent may be an asleep one (agent.asleep set): the caller resumes it.
+    tabs: scopes, back, default_tab, previous, toggle_pin, memory, asleep, forget, resumable
+    (see Picker)."""
     os.environ.setdefault("ESCDELAY", "25")
     upgrade_term()
     picker = Picker(load, here_pane, toggle_later, summarize, warning, **tabs)

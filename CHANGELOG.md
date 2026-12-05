@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Bringing sessions back: the watcher keeps a list of the agent sessions running in tmux, and
+  the ones that were running when tmux stopped (a reboot, `kill-server`) show up in the
+  picker's new **asleep** tab. `enter` resumes one in a new window in its old tmux session and
+  folder (`claude --resume`, `codex resume`, `grok --resume`), `ctrl-x` twice forgets it.
+  `@ainav-resume-<agent>-flags` adds your usual flags. Also `tmux-ai-nav asleep`, `resume`
+  and `forget`. The watcher now runs with `@ainav-notify 'off'` too (it just doesn't notify).
 - grok: sessions of xAI's grok TUI are listed next to Claude's and Codex's (marked `gk`), with
   status (working, waiting for a tool permission, idle), the generated title, the preview,
   done tracking and notifications. Read from `~/.grok` (`$GROK_HOME`); nothing to set up.

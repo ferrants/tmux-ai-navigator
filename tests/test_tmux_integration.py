@@ -6,6 +6,7 @@ checks discovery, the picker window toggle, and switching an attached client to 
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -57,7 +58,7 @@ class TmuxIntegration(unittest.TestCase):
                         "-x", "120", "-y", "40"], check=True, env=env)
         subprocess.run(["tmux", "-L", SOCK, "new-session", "-d", "-s", "work", "-n", "agentwin"],
                        check=True, env=env)
-        # the plugin starts a notification watcher unless told not to
+        # no notifications from the watcher the plugin starts
         subprocess.run(["tmux", "-L", SOCK, "set", "-g", "@ainav-notify", "off"], check=True, env=env)
         # the "agent": a child of the pane's shell, like claude under bash
         cls.t.run("send-keys", "-t", "work:agentwin", "exec sleep 600 & wait", "Enter")
@@ -420,3 +421,95 @@ class TmuxIntegration(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipUnless(shutil.which("tmux"), "tmux not installed")
+class ResumeIntegration(unittest.TestCase):
+    """The watcher records a running agent; after the tmux server dies, a new server lists it
+    as asleep and `resume` brings it back in a new window of a recreated session."""
+
+    def setUp(self):
+        self.sock = f"ainav-resume-{os.getpid()}"
+        tmp = tempfile.mkdtemp()
+        self.config = os.path.join(tmp, "claude")
+        self.work = os.path.join(tmp, "my project")
+        self.bin = os.path.join(tmp, "bin")
+        self.log = os.path.join(tmp, "resumed")
+        for d in (os.path.join(self.config, "sessions"), os.path.join(self.config, "projects", "p"), self.work,
+                  self.bin):
+            os.makedirs(d)
+        # a fake `claude` for the resume command to run
+        with open(os.path.join(self.bin, "claude"), "w") as f:
+            f.write(f'#!/bin/sh\necho "$PWD $*" > {shlex.quote(self.log)}\nexec sleep 600\n')
+        os.chmod(os.path.join(self.bin, "claude"), 0o755)
+        self.sid = "0f6c1e2a-resume-test"
+        with open(os.path.join(self.config, "projects", "p", f"{self.sid}.jsonl"), "w") as f:
+            f.write(json.dumps({"type": "user", "message": {"content": "hello"}}) + "\n")
+        self.state_dir = os.path.join(tmp, "state")
+        self.env = dict(os.environ, CLAUDE_CONFIG_DIR=self.config, XDG_CACHE_HOME=os.path.join(tmp, "cache"),
+                        PATH=self.bin + os.pathsep + os.environ.get("PATH", ""), SHELL="/bin/sh")
+        self.env.pop("TMUX", None)
+
+    def tearDown(self):
+        subprocess.run(["tmux", "-L", self.sock, "kill-server"], capture_output=True, env=self.env)
+
+    def tmux(self, *args):
+        return subprocess.run(["tmux", "-L", self.sock, *args], capture_output=True, text=True,
+                              env=self.env).stdout
+
+    def cli(self, *args):
+        bin_ = os.path.join(HERE, "..", "bin", "tmux-ai-nav")
+        return subprocess.run([bin_, "-L", self.sock, "--state-dir", self.state_dir, *args], capture_output=True,
+                              text=True, env=self.env)
+
+    def start_server(self):
+        subprocess.run(["tmux", "-L", self.sock, "-f", "/dev/null", "new-session", "-d", "-s", "home"],
+                       check=True, env=self.env)
+        self.tmux("set", "-g", "default-shell", "/bin/sh")
+
+    def roster(self):
+        try:
+            with open(os.path.join(self.state_dir, "roster.json")) as f:
+                return json.load(f)["sessions"]
+        except (OSError, ValueError, KeyError):
+            return {}
+
+    def test_recorded_then_resumed_after_server_restart(self):
+        self.start_server()
+        self.tmux("new-session", "-d", "-s", "work", "-n", "api", "-c", self.work)
+        self.tmux("send-keys", "-t", "work:api", "exec sleep 600 & wait", "Enter")
+        shell = int(self.tmux("display", "-p", "-t", "work:api", "#{pane_pid}").strip())
+
+        def child():
+            out = subprocess.run(["pgrep", "-P", str(shell), "sleep"], capture_output=True, text=True).stdout
+            return int(out.split()[0]) if out.split() else None
+        pid = wait_for(child)
+        self.assertTrue(pid)
+        with open(os.path.join(self.config, "sessions", f"{pid}.json"), "w") as f:
+            json.dump({"pid": pid, "sessionId": self.sid, "cwd": self.work, "status": "idle",
+                       "procStart": proc.snapshot().info(pid)[1], "pidDomain": proc.pid_domain(),
+                       "kind": "interactive"}, f)
+        self.cli("watch", "--start")
+        key = f"claude:{self.sid}"
+        rec = wait_for(lambda: self.roster().get(key), timeout=15)
+        self.assertTrue(rec, "the watcher didn't record the session")
+        self.assertEqual((rec["state"], rec["tmux_session"], rec["window_name"], rec["cwd"]),
+                         ("live", "work", "api", self.work))
+        os.kill(pid, 15)
+        self.tmux("kill-server")
+        wait_for(lambda: subprocess.run(["tmux", "-L", self.sock, "ls"], capture_output=True,
+                                        env=self.env).returncode != 0)
+
+        self.start_server()
+        out = self.cli("asleep", "--json")
+        rows = json.loads(out.stdout)
+        self.assertEqual([(r["id"], r["state"]) for r in rows], [(self.sid, "stopped")])
+        r = self.cli("resume", self.sid[:8])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        got = wait_for(lambda: os.path.exists(self.log) and open(self.log).read().strip(), timeout=5)
+        self.assertEqual(got, f"{self.work} --resume {self.sid}")
+        windows = self.tmux("list-windows", "-t", "work", "-F", "#{window_name}").split()
+        self.assertIn("api", windows)
+        self.assertTrue(self.roster()[key]["resuming_at"])
+        self.cli("forget", self.sid)
+        self.assertNotIn(key, self.roster())

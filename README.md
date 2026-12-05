@@ -73,6 +73,7 @@ set -g @ainav-notify 'tmux'          # notifications, see below (default tmux)
 set -g @ainav-default-tab 'all'      # tab to open on: all, session or project (default all)
 set -g @ainav-resume '10'            # minutes the "↺ back" view is offered after a jump; 0 = off
 set -g @ainav-memory 'off'           # on: show each agent's memory use (default off)
+set -g @ainav-resume-claude-flags '' # extra flags when resuming a session, see below
 ```
 
 The plugin doesn't take a key that's already bound. Many configs use `prefix a` for
@@ -116,11 +117,12 @@ goes back to.
 |---|---|
 | type | search window name, title, project, path, branch, status, extras and the preview's last prompt and reply (all words must match; ignores case unless the search has a capital; matches are highlighted in the preview) |
 | ↑ ↓ / ctrl-p ctrl-n, PgUp PgDn | move |
-| enter | jump to that agent's pane (or expand "older") |
+| enter | jump to that agent's pane (or expand "older"; in the asleep tab, resume the session) |
 | tab / shift-tab | next / previous tab (see below) |
 | ctrl-s | group: priority sections, or by project |
 | ctrl-l | flag or unflag the selected session for later |
 | ctrl-t | pin or unpin the selected session |
+| ctrl-x | in the asleep tab: press twice to forget the session |
 | ctrl-u / ctrl-w | clear the search / delete the last word |
 | esc | clear the search, or quit if it's empty |
 
@@ -162,6 +164,8 @@ The tabs across the top narrow the list to where you opened the picker from:
 - **the project** (e.g. `~/code/api`): agents whose folder is in the same git repo as the
   pane you opened from (or the same folder, outside git). This includes a project spread over
   several tmux sessions. `ctrl-s` grouping is different: it groups by tmux session name.
+- **asleep**: sessions that were running when tmux stopped, to resume (see
+  [Bringing sessions back](#bringing-sessions-back)). The other tabs' header counts them.
 
 Each tab keeps its own search and cursor while the picker is open.
 
@@ -183,6 +187,36 @@ TERM is upgraded to its `-256color` variant for the picker, and tmux maps colors
 clients that can't show them. On 8-color terminals it falls back to the basic ANSI colors.
 
 From scripts: `tmux-ai-nav list [--json] [--all]`.
+
+## Bringing sessions back
+
+The watcher (see [Notifications](#notifications)) also keeps a list of the sessions running in
+your panes. When tmux stops while they're running (a reboot, a crash, `tmux kill-server`),
+they show up in the picker's **asleep** tab after tmux starts again:
+
+- `enter` resumes one in a new window of the tmux session it was in (recreated if it's gone),
+  in its folder and with its old window name, and switches to it. The command
+  (`claude --resume <id>`, `codex resume <id>` or `grok --resume <id>`) is typed into the new
+  window's shell, so quitting the agent leaves you at a prompt.
+- `ctrl-x` twice forgets one. Only the list forgets it; the conversation stays on disk.
+
+A session you quit yourself while tmux keeps running isn't offered. Agents stopping in the
+minute before tmux does count as stopped with it, since that's how shutdowns go. Only
+sessions whose conversation is known for certain are recorded: Codex panes matched by a
+guess (see [Codex](#codex)) and TUIs that were never prompted are left out.
+
+To resume with your usual flags, set them per agent (they're added to the command as written):
+
+```tmux
+set -g @ainav-resume-claude-flags '--dangerously-skip-permissions'
+set -g @ainav-resume-codex-flags '--search'
+set -g @ainav-resume-grok-flags ''
+```
+
+From scripts: `tmux-ai-nav asleep [--json]`, `tmux-ai-nav resume <id>` (or the start of the
+id) and `tmux-ai-nav forget <id>`. The list is
+`~/.local/state/tmux-ai-navigator/roster.json`; stopped sessions are kept until resumed or
+forgotten (the newest 200).
 
 ## Codex
 
@@ -236,7 +270,7 @@ settings, so you can try sounds and volumes.
 
 | option | default | |
 |---|---|---|
-| `@ainav-notify` | `tmux` | `tmux`: a message in the status line. `system`: a desktop notification (`notify-send` on Linux; `terminal-notifier` or `osascript` on macOS). `terminal`: asks your terminal for a desktop notification (OSC 777; works over SSH in terminals that support it, such as kitty, WezTerm, foot and Ghostty). `bell`: rings the terminal bell. `off`: no watcher. |
+| `@ainav-notify` | `tmux` | `tmux`: a message in the status line. `system`: a desktop notification (`notify-send` on Linux; `terminal-notifier` or `osascript` on macOS). `terminal`: asks your terminal for a desktop notification (OSC 777; works over SSH in terminals that support it, such as kitty, WezTerm, foot and Ghostty). `bell`: rings the terminal bell. `off`: no notifications (the watcher still runs, to keep the list of sessions to bring back). |
 | `@ainav-notify-on` | `done,waiting` | which events to notify about |
 | `@ainav-notify-sound` | `off` | `soft` (or `on`): a short, quiet two-note chime, generated on first use. `system`: your desktop's sound theme (freedesktop `complete`/`message-new-instant` on Linux, Glass/Ping on macOS). Or the path to a sound file. Played with `afplay`, `paplay`, `pw-play`, `ffplay` or `aplay`, whichever is found first. |
 | `@ainav-notify-sound-done`, `@ainav-notify-sound-waiting` | | per event: `soft`, `system` or a file |
@@ -245,9 +279,8 @@ settings, so you can try sounds and volumes.
 | `@ainav-notify-visible` | `off` | `on` also notifies for panes that are on screen |
 | `@ainav-notify-command` | | a command to run as well, with `AINAV_EVENT` (`done` or `waiting`), `AINAV_TITLE`, `AINAV_PROJECT`, `AINAV_WINDOW`, `AINAV_PANE`, `AINAV_TMUX_SESSION`, `AINAV_SESSION_ID`, `AINAV_CWD` and `AINAV_MESSAGE` set |
 
-Options are re-read every few seconds. Turning `@ainav-notify` on or off takes effect when
-the plugin is loaded again (`tmux source ~/.tmux.conf`), which also restarts the watcher.
-There is one watcher per tmux server. It exits with the server and re-reads only the session
+Options are re-read every few seconds, `@ainav-notify` included. Loading the plugin again
+(`tmux source ~/.tmux.conf`) restarts the watcher. There is one watcher per tmux server. It exits with the server and re-reads only the session
 files that changed, so it costs next to nothing while idle.
 
 For example, a phone push through [ntfy](https://ntfy.sh):
@@ -315,7 +348,10 @@ example. You can also pass `--extras 'command'` to `tmux-ai-nav`.
 - **Notifications.** `tmux-ai-nav watch` polls the session files twice a second and only
   looks at panes and titles when a session's status actually changes. While Codex TUIs are
   running, it also reads pane titles once a second (one tmux call). While grok TUIs are running,
-  it reads their event logs once a second, only the lines added since the last read.
+  it reads their event logs once a second, only the lines added since the last read. Every
+  5 seconds it also lists the agents in panes and records them in `roster.json` (written only
+  when something changed, or once a minute); the server whose process is gone marks its
+  sessions as stopped.
 - **Done.** tmux hooks (`after-select-window`, `after-select-pane`, `client-session-changed`, …)
   run `tmux-ai-nav seen`, which records the panes on screen and the panes that just left it.
   A session is "done" when it went idle after real work, later than its pane was last seen.
@@ -341,7 +377,10 @@ example. You can also pass `--extras 'command'` to `tmux-ai-nav`.
 - grok's files are internals too, and only grok 1.0.77 on Linux has been tested. On macOS a
   grok TUI is matched to its session by start time, which hasn't been checked yet.
 - Matching a Codex pane to its conversation is a best guess when the title has no name (older
-  Codex versions) and several Codex TUIs share a folder: two of them may swap previews.
+  Codex versions) and several Codex TUIs share a folder: two of them may swap previews. Those
+  sessions aren't recorded for bringing back.
+- Sessions are only recorded while the watcher runs, every 5 seconds. One that started and
+  stopped with tmux in between isn't offered, and a window's layout (splits) isn't restored.
 
 ## Uninstall
 

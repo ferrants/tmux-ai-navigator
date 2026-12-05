@@ -51,6 +51,8 @@ class Agent:
     loops: List[dict] = field(default_factory=list)  # scheduled loops still active (transcript.loops)
     shells: List[dict] = field(default_factory=list)  # background Bash-tool shells: {pid, started, command}
     memory: Optional[dict] = None  # with @ainav-memory: {rss, tree, children} (proc.memory)
+    verified: bool = True  # the session id is known for sure (not a best guess), so it can be resumed
+    asleep: Optional[dict] = None  # a roster record: a session that isn't running (see roster.py)
 
     @property
     def in_tmux(self):
@@ -239,7 +241,8 @@ class Discovery:
         self.threads = codex.Threads()
         self.grok_sessions = grok.ActiveSessions()
         self._server = None
-        self._scan = (0.0, {})
+        self._scan = (0.0, {}, set())
+        self.failed = set()  # agent kinds whose last lookup failed (their list may be incomplete)
         transcript.load_title_cache()
 
     def server(self):
@@ -251,19 +254,22 @@ class Discovery:
         """{"codex": [(pid, argv)], "grok": [...]}: the TUI processes, re-scanned every few
         seconds in one pass over the process table."""
         now = now or time.time()
-        at, found = self._scan
+        at, found = self._scan[:2]
         if now - at >= SCAN_S:
-            found = {}
+            found, failed = {}, set()
             try:
                 procs = procmod.processes_matching(lambda n: n == "codex" or grok.is_name(n), self.proc)
             except Exception:  # never let this break the Claude list
                 procs = []
+                failed |= POLLED
             for kind, mod, match in (("codex", codex, lambda n: n == "codex"), ("grok", grok, grok.is_name)):
                 try:
                     found[kind] = mod.tuis(table, [(pid, argv) for pid, argv, name in procs if match(name)])
                 except Exception:
                     found[kind] = []
-            self._scan = (now, found)
+                    failed.add(kind)
+            self._scan = (now, found, failed)
+        self.failed |= self._scan[2]
         return {kind: [(pid, argv) for pid, argv in v if table.info(pid)] for kind, v in found.items()}
 
     def codex_tuis(self, table, now=None):
@@ -298,6 +304,7 @@ class Discovery:
         return out
 
     def agents(self, current_session=None, include_untracked=False, record_seen=True, strict=False):
+        self.failed = set()
         table = procmod.snapshot(self.proc)
         entries = claude.live(self.files.read(), table, self.domain)
         polled = self.polled(table)
@@ -315,11 +322,11 @@ class Discovery:
         try:
             entries += codex.entries(found, mapping, table, self.threads, proc=self.proc)
         except Exception:
-            pass
+            self.failed.add("codex")
         try:
             entries += grok.entries(found_grok, mapping, table, self.grok_sessions, proc=self.proc)
         except Exception:
-            pass
+            self.failed.add("grok")
         out = []
         for d in entries:
             cwd = text(d.get("cwd"))
@@ -332,7 +339,8 @@ class Discovery:
                 started = started / 1000.0 if isinstance(started, (int, float)) else None
             a = Agent(kind=d.get("agent") or "claude", pid=d["pid"], session_id=d["sessionId"],
                       name=text(d.get("name")) or os.path.basename(cwd) or d["sessionId"][:8],
-                      cwd=cwd, status=text(d.get("status")) or "unknown", since=since, started=started)
+                      cwd=cwd, status=text(d.get("status")) or "unknown", since=since, started=started,
+                      verified=d.get("verified", True) is True)
             hits = mapping.get(d["pid"])
             if hits:
                 p = hits[0]

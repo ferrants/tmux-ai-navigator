@@ -182,28 +182,37 @@ def ms_or_s(ms, s):
     return float(s) if isinstance(s, (int, float)) else 0.0
 
 
-def match(sessions, threads):
+def match(sessions, threads, sure=None):
     """{pid: thread row} for TUIs [{pid, start, cwd, name, resume}], each thread used once.
 
     A conversation name in the title is the best evidence, then an explicit resume id, then
     the latest conversation in the TUI's folder that was active since the TUI started.
+    sure: a set that gets the pids whose match leaves no doubt (a unique name in the folder,
+    the resume id, or the only TUI and the only candidate thread in a folder), as opposed
+    to a best guess; only those are safe to resume later.
     """
     out, used = {}, set()
+    sure = set() if sure is None else sure
     by_id = {t["id"]: t for t in threads}
 
-    def take(s, t):
+    def take(s, t, certain):
         out[s["pid"]] = t
         used.add(t["id"])
+        if certain:
+            sure.add(s["pid"])
 
     for s in sessions:
         if s.get("name"):
             cands = [t for t in threads if t["id"] not in used and (t.get("name") or "") == s["name"]
                      and (t.get("cwd") or "") == s["cwd"]]
             if cands:
-                take(s, max(cands, key=lambda t: t["updated"]))
+                take(s, max(cands, key=lambda t: t["updated"]), len(cands) == 1)
     for s in sessions:
         if s["pid"] not in out and s.get("resume") in by_id and s["resume"] not in used:
-            take(s, by_id[s["resume"]])
+            take(s, by_id[s["resume"]], True)
+    folders = {}
+    for s in sessions:
+        folders[s["cwd"]] = folders.get(s["cwd"], 0) + 1
     # newest TUIs pick first: an older TUI in the same folder is the one that went quiet
     for s in sorted(sessions, key=lambda s: -(s.get("start") or 0)):
         if s["pid"] in out:
@@ -211,7 +220,7 @@ def match(sessions, threads):
         cands = [t for t in threads if t["id"] not in used and (t.get("cwd") or "") == s["cwd"]
                  and t["updated"] >= (s.get("start") or 0) - 5]
         if cands:
-            take(s, max(cands, key=lambda t: t["updated"]))
+            take(s, max(cands, key=lambda t: t["updated"]), len(cands) == 1 and folders[s["cwd"]] == 1)
     return out
 
 
@@ -314,15 +323,18 @@ def entries(found, mapping, table, threads, now=None, proc=procmod.PROC):
         sessions.append({"pid": pid, "start": procmod.start_epoch(info[1], proc) if info else 0.0,
                          "procStart": info[1] if info else None, "cwd": hits[0].pane_current_path,
                          "name": name, "resume": resume_id(argv), "status": status})
-    matched = match(sessions, threads.rows(now) if threads else [])
+    sure = set()
+    matched = match(sessions, threads.rows(now) if threads else [], sure)
     out = []
     for s in sessions:
         t = matched.get(s["pid"])
         rec = {"agent": "codex", "pid": s["pid"], "procStart": s["procStart"], "status": s["status"],
-               "cwd": s["cwd"], "sessionId": f"codex-{s['pid']}", "started": s["start"] or None}
+               "cwd": s["cwd"], "sessionId": f"codex-{s['pid']}", "started": s["start"] or None,
+               "verified": False}
         since = s["start"] or None
         if t:
             rec["sessionId"] = t["id"]
+            rec["verified"] = s["pid"] in sure
             rec["cwd"] = t.get("cwd") or s["cwd"]
             rec["threadName"] = t.get("name") or ""
             first = t.get("first_user_message") or t.get("title") or ""

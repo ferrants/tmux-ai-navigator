@@ -14,6 +14,7 @@
 #   set -g @ainav-notify-sound 'soft'   # soft, system, off, or a sound file; @ainav-notify-volume 0-100
 #   set -g @ainav-default-tab 'all'     # picker tab to open on: all, session or project
 #   set -g @ainav-resume '10'           # minutes the picker reopens on the "back" view after a jump; 0 = off
+#   set -g @ainav-resume-claude-flags '' # flags added when resuming a session from the asleep tab (also -codex-, -grok-)
 # Manual install: run-shell /path/to/tmux-ai-navigator/tmux-ai-navigator.tmux
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BIN="$DIR/bin/tmux-ai-nav"
@@ -67,5 +68,6 @@ done
 # its hook runs, so look a moment later (the detach time is what gets recorded)
 tmux set-hook -g "client-detached[87]" "run-shell -b \"'$BIN' seen --delay 0.5\""
 
-# notifications when an agent finishes or needs you (see README; @ainav-notify 'off' disables)
+# notifications when an agent finishes or needs you, and the list of sessions to bring back
+# after tmux stops (see README; @ainav-notify 'off' turns off just the notifications)
 tmux run-shell -b "'$BIN' watch --start"

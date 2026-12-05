@@ -401,15 +401,18 @@ def state(pid, table, registry, now=None, proc=procmod.PROC):
     token = info[1] if info else None
     start = procmod.start_epoch(token, proc) if token else 0.0
     out = {"sessionId": f"grok-{pid}", "cwd": "", "status": "idle", "since": start or None,
-           "started": start or None, "procStart": token, "dir": None}
+           "started": start or None, "procStart": token, "dir": None, "verified": False}
     found = registry.lookup(pid, token, start)
+    # sure when the start token matched exactly (Linux), not just by time (macOS)
+    sure = bool(found) and str(token or "").isdigit()
     if not found:
         sid = open_session(pid, proc)
         found = (sid, "") if sid else None
+        sure = bool(found)
     if not found:
         return out  # not prompted yet, or grok changed its files: listed, as idle
     sid, cwd = found
-    out["sessionId"], out["cwd"] = sid, cwd
+    out["sessionId"], out["cwd"], out["verified"] = sid, cwd, sure
     d = session_dir(sid, cwd)
     if not d:
         return out  # a brand-new session: grok creates its folder with the first prompt
@@ -451,6 +454,6 @@ def entries(found, mapping, table, registry, now=None, proc=procmod.PROC):
             _dirs[s["sessionId"]] = s["dir"]
         out.append({"agent": "grok", "pid": pid, "procStart": s["procStart"], "sessionId": s["sessionId"],
                     "cwd": s["cwd"] or hits[0].pane_current_path, "status": s["status"], "since": s["since"],
-                    "started": s["started"], "threadName": s.get("title", ""),
+                    "started": s["started"], "threadName": s.get("title", ""), "verified": s["verified"],
                     "firstMessage": pane_name(hits[0].pane_title)})
     return out

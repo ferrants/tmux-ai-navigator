@@ -7,6 +7,7 @@ session is still in that state and its pane isn't on screen, then notifies.
 
 Options, re-read every few seconds (tmux `set -g`):
   @ainav-notify          comma list of: tmux, system, terminal, bell; or off   (default tmux)
+                         (off still runs the watcher: it also keeps the roster, see roster.py)
   @ainav-notify-on       which events: done, waiting                           (default both)
   @ainav-notify-sound    soft (= on), system, off, or a sound file              (default off)
   @ainav-notify-sound-done / @ainav-notify-sound-waiting   per-event: soft, system or a file
@@ -258,8 +259,9 @@ def deliver(tmux, agent, kind, opts):
 # ---- the watcher ----------------------------------------------------------------------------
 
 class Watcher:
-    def __init__(self, discovery, deliver_fn=deliver, clock=time.time):
+    def __init__(self, discovery, deliver_fn=deliver, clock=time.time, recorder=None):
         self.disc = discovery
+        self.recorder = recorder  # roster.Recorder: what runs where, for resuming after tmux stops
         self.deliver = deliver_fn
         self.clock = clock
         self.prev = None
@@ -278,7 +280,7 @@ class Watcher:
         cur = snapshot(self.disc.files.read())
         cur.update(self.codex_snapshot(now))
         cur.update(self.grok_snapshot(now))
-        if self.prev is not None:
+        if self.prev is not None and self.opts.get("notify", "").strip() != "off":
             wanted = {e.strip() for e in self.opts.get("notify-on", "").split(",")}
             try:
                 delay = max(0.0, float(self.opts.get("notify-delay") or 0))
@@ -348,6 +350,11 @@ class Watcher:
                 self.step()
             except Exception:
                 pass  # keep watching; a bad moment (tmux busy, file mid-write) shouldn't end it
+            if self.recorder:
+                try:
+                    self.recorder.step()
+                except Exception:
+                    pass
             time.sleep(POLL_S)
 
 
@@ -441,7 +448,9 @@ def watch(discovery):
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     clean_stale_locks(directory, server)
     try:
-        Watcher(discovery).run(lambda: server_alive(server))
+        from . import roster
+        recorder = roster.Recorder(discovery, roster.Roster(directory))
+        Watcher(discovery, recorder=recorder).run(lambda: server_alive(server))
     finally:
         lock.close()
     return 0

@@ -91,6 +91,18 @@ MEMORY = [(412, 655, 3), (298, 410, 2), (2530, 3110, 5), (366, 520, 3), (505, 18
           (690, 930, 4), (447, 1290, 5), (322, 470, 2), (1180, 1420, 4), (259, 330, 1), (388, 540, 3)]
 
 
+# sessions that were running when tmux stopped: (kind, tmux session, window, title, ended ago, you, agent)
+ASLEEP = [
+    ("claude", "2api", "billing", "Usage-based billing for the API", 14 * H,
+     "bill api customers by request volume", "Metering is in place; invoices are next. The Stripe usage records "
+     "are written hourly."),
+    ("codex", "1web", "", "Image upload size limits", 14 * H,
+     "limit avatar uploads to 5MB", "Uploads over 5MB now get a clear error before they start."),
+    ("claude", "3infra", "backups", "Nightly database backups", 2 * D,
+     "set up nightly backups of the prod database", "Backups run at 03:00 UTC and are kept for 30 days."),
+]
+
+
 class Demo:
     def __init__(self, now=None):
         self.t0 = now or time.time()
@@ -119,6 +131,16 @@ class Demo:
             a.memory = {"rss": rss * 2 ** 20, "tree": tree * 2 ** 20, "children": kids}
             a.summary = {"user": you, "assistant": said}
             self.list.append(a)
+        self.sleeping = []
+        for i, (kind, sess, win, title, ago, you, said) in enumerate(ASLEEP):
+            project = sess.lstrip("0123456789")
+            sid = f"demo-asleep-{i}"
+            rec = {"kind": kind, "id": sid, "cwd": f"~/code/{project}", "title": title, "state": "stopped",
+                   "tmux_session": sess, "window_name": win, "ended_at": self.t0 - ago}
+            a = Agent(kind=kind, pid=0, session_id=sid, name=project, cwd=rec["cwd"], status="asleep",
+                      since=rec["ended_at"], tmux_session=sess, window_name=win, title=title, asleep=rec)
+            a.summary = {"user": you, "assistant": said}
+            self.sleeping.append(a)
         self.here = "%4"  # as if opened from the dark-mode pane
         self.opener = ("$1", "1web", "~/code/web")  # as if opened from a pane in the web session
 
@@ -142,5 +164,11 @@ class Demo:
         self.pins.add(agent.session_id)
         return True
 
+    def asleep(self):
+        return list(self.sleeping)
+
+    def forget(self, agent):
+        self.sleeping = [a for a in self.sleeping if a.session_id != agent.session_id]
+
     def summary(self, session_id):
-        return next((a.summary for a in self.list if a.session_id == session_id), {})
+        return next((a.summary for a in self.list + self.sleeping if a.session_id == session_id), {})

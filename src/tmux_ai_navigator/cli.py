@@ -8,6 +8,9 @@
   tmux-ai-nav pin --pane PANE                  pin or unpin the agent in PANE (top of the picker)
   tmux-ai-nav last --client TTY --pane PANE    jump to the agent pane you were on before this one
   tmux-ai-nav watch [--start|--stop]           notify when agents finish or need you
+  tmux-ai-nav asleep [--json]                  sessions that stopped with tmux, ready to resume
+  tmux-ai-nav resume ID [--client TTY]         resume one in a new tmux window (id or its start)
+  tmux-ai-nav forget ID                        drop one from the asleep list
   tmux-ai-nav watch --test done|waiting        send a sample notification with your settings
   tmux-ai-nav demo                             run the picker on made-up sessions
 """
@@ -21,7 +24,8 @@ import sys
 import time
 from dataclasses import asdict
 
-from . import state, views
+from . import resume, roster, state, views
+from . import proc as procmod
 from .agents import Discovery, fmt_age, fmt_bytes, sort_agents
 from .extras import Extras
 from .state import State
@@ -184,13 +188,20 @@ def cmd_ui(args):
         back = back if views.worth_restoring(back) else None
     except Exception:  # no server or unreadable state: just open fresh
         pass
+    rost = roster.Roster(disc.state.dir)
+
+    def forget(a):
+        with rost.update() as d:
+            roster.forget(d, roster.key(a.kind, a.session_id))
+
     choice, view = pick(lambda: disc.agents(current_session=current), here_pane=args.here,
                         toggle_later=disc.toggle_later, toggle_pin=disc.toggle_pin,
                         warning=lambda: disc.extras.error,
                         previous=lambda agents: getattr(previous_agent(disc, args.client, args.here, agents),
                                                         "pane_id", None),
                         scopes=views.opener_scopes(current, name, cwd), back=back,
-                        default_tab=opts["@ainav-default-tab"] or "all", memory=disc.memory)
+                        default_tab=opts["@ainav-default-tab"] or "all", memory=disc.memory,
+                        asleep=lambda: roster.load_asleep(rost), forget=forget, resumable=roster.resumable)
     if choice is None:
         if args.origin:
             tmux.run("select-window", "-t", args.origin, check=False)
@@ -198,6 +209,11 @@ def cmd_ui(args):
     client = args.client
     if client and client not in tmux.clients():
         client = None  # the client that opened us is gone; fall back to tmux's notion of current
+    if choice.asleep:
+        rc = resume_session(tmux, disc, rost, choice.asleep, client, current)
+        if rc and args.origin:
+            tmux.run("select-window", "-t", args.origin, check=False)
+        return rc
     try:
         tmux.jump(client, choice.tmux_session_id, choice.window_id, choice.pane_id)
     except TmuxError as e:
@@ -209,6 +225,86 @@ def cmd_ui(args):
     if view:
         with disc.state.update() as d:
             views.save_back(d, disc.server(), view)
+    return 0
+
+
+def resume_session(tmux, disc, rost, rec, client, fallback_session=None, cli=False):
+    """Resume a roster record in a new window and switch to it; if it's running already,
+    just switch there. Problems go to tmux's message line (or stderr, from the command line)."""
+    running = next((a for a in disc.agents(record_seen=False, include_untracked=True)
+                    if a.session_id == rec["id"]), None)
+    try:
+        if running and running.in_tmux:
+            tmux.jump(client, running.tmux_session_id, running.window_id, running.pane_id)
+            return 0
+        if running:
+            raise TmuxError(f"{rec.get('title') or rec['id']} is already running outside tmux (pid {running.pid})")
+        why = roster.resumable(rec)
+        if why:
+            raise TmuxError(f"can't resume {rec.get('title') or rec['id']}: {why}")
+        flags = tmux_option(tmux, resume.FLAG_OPTIONS.get(rec["kind"], ""))
+        sid, wid, pane = resume.launch(tmux, rec, flags, fallback_session)
+        with rost.update() as d:
+            roster.mark_resuming(d, roster.key(rec["kind"], rec["id"]))
+        try:
+            tmux.jump(client, sid, wid, pane)
+        except TmuxError:  # no client to switch (e.g. run from a script): it's open, that's enough
+            if cli:
+                print(f"resumed in {rec.get('tmux_session') or sid} ({pane})")
+    except (TmuxError, ValueError) as e:
+        if cli:
+            print(f"tmux-ai-nav: {e}", file=sys.stderr)
+        else:
+            tmux.run("display-message", f"tmux-ai-nav: {e}", check=False)
+        return 1
+    return 0
+
+
+def find_record(d, ident):
+    """The record whose session id is `ident` or starts with it (unique), else None."""
+    hits = [r for r in d["sessions"].values() if r["id"] == ident]
+    if not hits:
+        hits = [r for r in d["sessions"].values() if r["id"].startswith(ident)]
+    return hits[0] if len(hits) == 1 else None
+
+
+def cmd_asleep(args):
+    rost = roster.Roster(args.state_dir or state.state_dir())
+    rows = [a.asleep for a in roster.load_asleep(rost)]
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    now = time.time()
+    for r in rows:
+        print("\t".join([r["state"], fmt_age(now - (r.get("ended_at") or now)), r["kind"], r.get("title") or "",
+                         r.get("tmux_session") or "", r.get("cwd") or "", r["id"]]))
+    return 0
+
+
+def cmd_resume(args):
+    tmux = make_tmux(args)
+    disc = discovery(args, tmux)
+    rost = roster.Roster(disc.state.dir)
+    d = rost.read()
+    roster.settle(d, procmod.snapshot())
+    rec = find_record(d, args.id)
+    if not rec:
+        print(f"tmux-ai-nav: no recorded session matches {args.id!r}", file=sys.stderr)
+        return 1
+    client = args.client if args.client and args.client in tmux.clients() else None
+    current = tmux.client_format(client, "#{session_id}").strip() if client else None
+    return resume_session(tmux, disc, rost, rec, client, current or None, cli=True)
+
+
+def cmd_forget(args):
+    rost = roster.Roster(args.state_dir or state.state_dir())
+    with rost.update() as d:
+        rec = find_record(d, args.id)
+        if rec:
+            roster.forget(d, roster.key(rec["kind"], rec["id"]))
+    if not rec:
+        print(f"tmux-ai-nav: no recorded session matches {args.id!r}", file=sys.stderr)
+        return 1
     return 0
 
 
@@ -296,8 +392,8 @@ def cmd_pin(args):
 
 
 def cmd_watch(args):
-    """--start (from the plugin): replace this server's watcher with a fresh detached one,
-    or just stop it when notifications are off. --stop: stop it."""
+    """--start (from the plugin): replace this server's watcher with a fresh detached one
+    (it runs with notifications off too: it also records sessions for resuming). --stop: stop it."""
     from . import notify
 
     disc = discovery(args)
@@ -311,7 +407,7 @@ def cmd_watch(args):
         return notify.watch(disc)
     server = disc.server()
     notify.stop_existing(disc.state.dir, server)
-    if args.stop or (tmux_option(disc.tmux, "@ainav-notify") or "tmux").strip() == "off":
+    if args.stop:
         return 0
     cmd = self_command() + server_flags(args)
     if args.sessions_dir:
@@ -330,8 +426,11 @@ def cmd_demo(args):
     locale.setlocale(locale.LC_ALL, "")
     data = demo.Demo()
     choice, _ = pick(data.agents, here_pane=data.here, toggle_later=data.toggle_later, summarize=data.summary,
-                     toggle_pin=data.toggle_pin, scopes=views.opener_scopes(*data.opener), memory=args.memory)
-    if choice is not None:
+                     toggle_pin=data.toggle_pin, scopes=views.opener_scopes(*data.opener), memory=args.memory,
+                     asleep=data.asleep, forget=data.forget)
+    if choice is not None and choice.asleep:
+        print(f"would resume {choice.title} in a new window in {choice.tmux_session}")
+    elif choice is not None:
         print(f"would jump to {choice.location} ({choice.title})")
     return 0
 
@@ -389,6 +488,19 @@ def main(argv=None):
     p.add_argument("--stop", action="store_true", help="stop this tmux server's watcher")
     p.add_argument("--test", choices=["done", "waiting"], help="send a sample notification with your settings")
     p.set_defaults(func=cmd_watch)
+
+    p = sub.add_parser("asleep", help="list sessions that stopped with tmux (or were hibernated), to resume")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_asleep)
+
+    p = sub.add_parser("resume", help="resume a recorded session in a new tmux window")
+    p.add_argument("id", help="session id, or enough of its start to be unique")
+    p.add_argument("--client", help="#{client_tty} of the client to switch")
+    p.set_defaults(func=cmd_resume)
+
+    p = sub.add_parser("forget", help="drop a session from the asleep list")
+    p.add_argument("id", help="session id, or enough of its start to be unique")
+    p.set_defaults(func=cmd_forget)
 
     p = sub.add_parser("demo", help="run the picker on made-up sessions (no tmux needed)")
     p.add_argument("--memory", action="store_true", help="show the memory column, as @ainav-memory does")
