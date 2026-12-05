@@ -20,7 +20,7 @@ REFRESH_S = 1.0
 BADGE_COLORS = {"warn": "err", "info": "accent", "dim": "dim"}
 MEMORY_HIGH = 2 * 2 ** 30  # an agent's memory is shown in orange from here
 
-HELP = "enter jump · type to search · ↑↓ move · ⇥ tabs · ^s group · ^l later · ^t pin · esc clear/quit"
+HELP = "enter jump · type to search · ↑↓ move · ⇥ tabs · ^s group · ^l later · ^t pin · ^x hibernate · esc clear/quit"
 ASLEEP_HELP = "enter resume · ^x forget · type to search · ↑↓ move · ⇥ tabs · esc clear/quit"
 ASLEEP_SCOPE = {"kind": "asleep", "value": "", "label": "asleep"}
 ASLEEP_TITLES = {"resuming": "RESUMING", "stopped": "TMUX STOPPED", "hibernated": "HIBERNATED"}
@@ -196,6 +196,13 @@ def build_asleep(sleeping, query, now=None, text=None):
     return items, shown
 
 
+def forget_note(a):
+    size = (a.asleep or {}).get("stash_size")
+    if size:
+        return f"its backup ({fmt_bytes(size)}) is deleted too"
+    return "only this list forgets it; the conversation stays on disk"
+
+
 def asleep_group(a, now):
     r = a.asleep or {}
     at = r.get("resuming_at")
@@ -244,10 +251,11 @@ class Picker:
 
     def __init__(self, load, here_pane=None, toggle_later=None, summarize=None, warning=None,
                  scopes=None, back=None, default_tab="all", previous=None, toggle_pin=None, memory=False,
-                 asleep=None, forget=None, resumable=None):
+                 asleep=None, forget=None, resumable=None, hibernate=None):
         self.load = load                # () -> list[Agent]
         self.asleep_cb = asleep         # () -> list[Agent] of sessions that aren't running (roster.py)
         self.forget_cb = forget         # agent -> forgets an asleep session
+        self.hibernate_cb = hibernate   # agent -> stops it, keeping it asleep; returns a message
         self.resumable = resumable or (lambda rec: "")  # record -> why it can't be resumed, or ""
         self.sleeping = []
         self.confirm = None             # (action, row key, time) waiting for the second ^x
@@ -554,7 +562,9 @@ class Picker:
         if group == "resuming":
             lines.append((f"resuming · started {fmt_age(now - r['resuming_at'])} ago", self.c["busy"]))
         elif group == "hibernated":
-            lines.append((f"z hibernated {ago} ago", self.c["dim"]))
+            size = r.get("stash_size")
+            lines.append((f"z hibernated {ago} ago" + (f" · backup {fmt_bytes(size)}" if size else ""),
+                          self.c["dim"]))
         else:
             lines.append((f"z tmux stopped while it was running · {ago} ago", self.c["dim"]))
         why = self.resumable(r)
@@ -764,16 +774,25 @@ class Picker:
             elif k == "\x18":
                 if sel is not None and items[sel][0] == "agent":
                     a = items[sel][1]
-                    if a.asleep and self.forget_cb:
-                        row = item_key(items[sel])
-                        if confirm and confirm[:2] == ("forget", row) and time.time() - confirm[2] < CONFIRM_S:
-                            self.forget_cb(a)
+                    row = item_key(items[sel])
+                    action = "forget" if a.asleep else "hibernate"
+                    cb = self.forget_cb if a.asleep else self.hibernate_cb
+                    if not cb:
+                        pass
+                    elif confirm and confirm[:2] == (action, row) and time.time() - confirm[2] < CONFIRM_S:
+                        if a.asleep:
+                            cb(a)
                             self.flash = f"forgot: {a.title}"
-                            self.refresh()
-                            last = time.time()
                         else:
-                            self.confirm = ("forget", row, time.time())
-                            self.flash = f"^x again to forget {a.title} (it stays on disk; only this list forgets it)"
+                            self.flash = f"hibernating {a.title}…"
+                            self.draw(items, sel, time.time())
+                            self.flash = cb(a) or ""
+                        self.refresh()
+                        last = time.time()
+                    else:
+                        self.confirm = (action, row, time.time())
+                        self.flash = (f"^x again to forget {a.title}: {forget_note(a)}" if a.asleep else
+                                      f"^x again to hibernate {a.title}: stop it now, resume it later from the asleep tab")
             elif k in (curses.KEY_BACKSPACE, "\x7f", "\x08"):
                 self.query, reset = self.query[:-1], True
             elif k == "\x15":

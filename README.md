@@ -122,7 +122,7 @@ goes back to.
 | ctrl-s | group: priority sections, or by project |
 | ctrl-l | flag or unflag the selected session for later |
 | ctrl-t | pin or unpin the selected session |
-| ctrl-x | in the asleep tab: press twice to forget the session |
+| ctrl-x | press twice: hibernate the selected session (in the asleep tab: forget it) |
 | ctrl-u / ctrl-w | clear the search / delete the last word |
 | esc | clear the search, or quit if it's empty |
 
@@ -164,8 +164,8 @@ The tabs across the top narrow the list to where you opened the picker from:
 - **the project** (e.g. `~/code/api`): agents whose folder is in the same git repo as the
   pane you opened from (or the same folder, outside git). This includes a project spread over
   several tmux sessions. `ctrl-s` grouping is different: it groups by tmux session name.
-- **asleep**: sessions that were running when tmux stopped, to resume (see
-  [Bringing sessions back](#bringing-sessions-back)). The other tabs' header counts them.
+- **asleep**: sessions you hibernated and ones that were running when tmux stopped, to resume
+  (see [Hibernating](#hibernating-and-bringing-sessions-back)). The other tabs' header counts them.
 
 Each tab keeps its own search and cursor while the picker is open.
 
@@ -188,17 +188,36 @@ clients that can't show them. On 8-color terminals it falls back to the basic AN
 
 From scripts: `tmux-ai-nav list [--json] [--all]`.
 
-## Bringing sessions back
+## Hibernating and bringing sessions back
 
 The watcher (see [Notifications](#notifications)) also keeps a list of the sessions running in
-your panes. When tmux stops while they're running (a reboot, a crash, `tmux kill-server`),
-they show up in the picker's **asleep** tab after tmux starts again:
+your panes. Sessions you hibernate, and sessions that were running when tmux stopped (a
+reboot, a crash, `tmux kill-server`), show up in the picker's **asleep** tab:
 
 - `enter` resumes one in a new window of the tmux session it was in (recreated if it's gone),
   in its folder and with its old window name, and switches to it. The command
   (`claude --resume <id>`, `codex resume <id>` or `grok --resume <id>`) is typed into the new
   window's shell, so quitting the agent leaves you at a prompt.
-- `ctrl-x` twice forgets one. Only the list forgets it; the conversation stays on disk.
+- `ctrl-x` twice forgets one. Only the list forgets it; the conversation stays on disk
+  (a hibernated session's backup is deleted).
+
+**Hibernating** ends a session you want to come back to later, freeing its memory and
+your attention. `ctrl-x` twice on an idle session (or `tmux-ai-nav hibernate --pane <pane>`
+from a key binding):
+
+1. copies its conversation files to `~/.local/share/tmux-ai-navigator/stash/`: Claude's
+   transcript and its folder, Codex's rollout file, grok's session folder. Claude deletes
+   transcripts after `cleanupPeriodDays` (30 days unless set) and grok can clean up idle
+   sessions too; resuming puts back whatever went missing (it never overwrites a file);
+2. stops the agent with SIGTERM, the same as closing its terminal. Claude, Codex and grok
+   save the conversation and exit (Claude and grok print how to resume it). It isn't forced:
+   an agent that doesn't stop within 10 seconds is left running;
+3. lists it under HIBERNATED in the asleep tab until you resume or forget it.
+
+The pane stays open at its shell. Only idle sessions can be hibernated: not one that's
+working, waiting for you, or has background shells (or, for grok, processes) running, and
+not one whose conversation is a guess. Anything typed into the agent's prompt but not sent is
+lost.
 
 A session you quit yourself while tmux keeps running isn't offered. Agents stopping in the
 minute before tmux does count as stopped with it, since that's how shutdowns go. Only
@@ -217,9 +236,10 @@ set -g @ainav-resume-grok-flags ''
 ```
 
 From scripts: `tmux-ai-nav asleep [--json]`, `tmux-ai-nav resume <id>` (or the start of the
-id) and `tmux-ai-nav forget <id>`. The list is
-`~/.local/state/tmux-ai-navigator/roster.json`; stopped sessions are kept until resumed or
-forgotten (the newest 200).
+id), `tmux-ai-nav forget <id>` and `tmux-ai-nav hibernate --pane <pane>`. The list is
+`~/.local/state/tmux-ai-navigator/roster.json`. Hibernated sessions are kept until resumed
+or forgotten, and so is their backup (hibernating again refreshes it). Sessions stopped with
+tmux are kept until resumed or forgotten (the newest 200).
 
 ## Codex
 

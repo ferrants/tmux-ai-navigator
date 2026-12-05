@@ -432,7 +432,7 @@ class ResumeIntegration(unittest.TestCase):
     as asleep and `resume` brings it back in a new window of a recreated session."""
 
     def setUp(self):
-        self.sock = f"ainav-resume-{os.getpid()}"
+        self.sock = f"ainav-resume-{os.getpid()}-{self._testMethodName[5:20]}"
         tmp = tempfile.mkdtemp()
         self.config = os.path.join(tmp, "claude")
         self.work = os.path.join(tmp, "my project")
@@ -516,3 +516,42 @@ class ResumeIntegration(unittest.TestCase):
         self.assertTrue(self.roster()[key]["resuming_at"])
         self.cli("forget", self.sid)
         self.assertNotIn(key, self.roster())
+
+    def fake_agent(self):
+        """A `sleep` under the shell of work:api with a Claude session file: (pid)."""
+        self.tmux("new-session", "-d", "-s", "work", "-n", "api", "-c", self.work)
+        self.tmux("send-keys", "-t", "work:api", "exec sleep 600 & wait", "Enter")
+        shell = int(self.tmux("display", "-p", "-t", "work:api", "#{pane_pid}").strip())
+
+        def child():
+            out = subprocess.run(["pgrep", "-P", str(shell), "sleep"], capture_output=True, text=True).stdout
+            return int(out.split()[0]) if out.split() else None
+        pid = wait_for(child)
+        self.assertTrue(pid)
+        with open(os.path.join(self.config, "sessions", f"{pid}.json"), "w") as f:
+            json.dump({"pid": pid, "sessionId": self.sid, "cwd": self.work, "status": "idle",
+                       "procStart": proc.snapshot().info(pid)[1], "pidDomain": proc.pid_domain(),
+                       "kind": "interactive"}, f)
+        return pid
+
+    def test_hibernate_then_resume_from_the_backup(self):
+        self.env["XDG_DATA_HOME"] = os.path.join(os.path.dirname(self.config), "data")
+        self.start_server()
+        pid = self.fake_agent()
+        pane = self.tmux("display", "-p", "-t", "work:api", "#{pane_id}").strip()
+        r = self.cli("hibernate", "--pane", pane)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(wait_for(lambda: os.path.exists(f"/proc/{pid}") and
+                                  subprocess.run(["kill", "-0", str(pid)], capture_output=True).returncode == 0,
+                                  timeout=0.2))
+        rec = self.roster()[f"claude:{self.sid}"]
+        self.assertEqual(rec["state"], "hibernated")
+        self.assertTrue(os.path.exists(os.path.join(rec["stash"], "manifest.json")))
+        # Claude's cleanup removes the transcript; resuming puts it back first
+        transcript = rec["files"]
+        os.remove(transcript)
+        r = self.cli("resume", self.sid)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(os.path.exists(transcript))
+        got = wait_for(lambda: os.path.exists(self.log) and open(self.log).read().strip(), timeout=5)
+        self.assertEqual(got, f"{self.work} --resume {self.sid}")

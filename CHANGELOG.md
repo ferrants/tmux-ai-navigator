@@ -8,6 +8,9 @@
   folder (`claude --resume`, `codex resume`, `grok --resume`), `ctrl-x` twice forgets it.
   `@ainav-resume-<agent>-flags` adds your usual flags. Also `tmux-ai-nav asleep`, `resume`
   and `forget`. The watcher now runs with `@ainav-notify 'off'` too (it just doesn't notify).
+- Hibernate: `ctrl-x` twice on an idle session (or `tmux-ai-nav hibernate --pane`) copies its
+  conversation files to `~/.local/share/tmux-ai-navigator/stash/`, stops the agent and keeps
+  it in the asleep tab. Resuming puts back any file the agent's cleanup removed meanwhile.
 - grok: sessions of xAI's grok TUI are listed next to Claude's and Codex's (marked `gk`), with
   status (working, waiting for a tool permission, idle), the generated title, the preview,
   done tracking and notifications. Read from `~/.grok` (`$GROK_HOME`); nothing to set up.

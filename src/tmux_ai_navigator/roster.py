@@ -10,9 +10,12 @@ sessions that were running when tmux stopped (a reboot, `tmux kill-server`) can 
     state:  live        running in a pane of `server` when last looked
             exited      it went away while its tmux server kept running: the user quit it
             stopped     its tmux server went away while it was running (or within a minute of it)
-            hibernated  stopped from the picker on purpose (phase 2)
+            hibernated  stopped from the picker on purpose, its files copied (stash.py)
     gone_at   when a scan first missed it; ended_at  when it stopped running
     resuming_at  when the picker last started it again (until it's seen running)
+    hibernating_at  set while it's being hibernated: if that's interrupted, it still ends up
+                 hibernated rather than exited
+    stash     where its files were copied, if it was ever hibernated (kept until forgotten)
 
 The notification watcher (one per tmux server) updates it every few seconds; only sessions
 whose id is certain (agents.Agent.verified) are recorded. An agent that disappears gets
@@ -28,7 +31,7 @@ import time
 from contextlib import contextmanager
 from urllib.parse import unquote
 
-from . import codex, grok, transcript
+from . import codex, grok, stash as stashmod, transcript
 from . import proc as procmod
 
 ROSTER_S = 5.0          # how often the watcher records what's running
@@ -152,8 +155,8 @@ def signature(seen):
 
 
 def observe(d, server, seen, failed=(), now=None):
-    """Record one scan of `server`: `seen` from observed(), failed: kinds whose lookup failed
-    (their sessions are neither added nor counted as gone)."""
+    """Record one scan of `server`, taken at `now`: `seen` from observed(), failed: kinds whose
+    lookup failed (their sessions are neither added nor counted as gone)."""
     now = now or time.time()
     srv = {k: server[k] for k in ("socket", "pid", "proc_start")}
     srv["last_scan"] = now
@@ -161,36 +164,45 @@ def observe(d, server, seen, failed=(), now=None):
     sessions = d["sessions"]
     for k, fields in seen.items():
         r = sessions.get(k)
-        if not r:
-            r = sessions[k] = {"first_seen": now}
-        r.update(fields)
-        r.update(state="live", server=server["key"], last_seen=now, gone_at=None, ended_at=None,
-                 resuming_at=None)
+        if r and max(r.get("ended_at") or 0, r.get("hibernating_at") or 0) > now:
+            continue  # it was hibernated after this scan looked: the scan is out of date
+        upsert(d, server, k, fields, now)
     for k, r in sessions.items():
         if r["state"] != "live" or r.get("server") != server["key"] or k in seen or r["kind"] in failed:
             continue
         if not r.get("gone_at"):
             r["gone_at"] = now
         elif now - r["gone_at"] >= GONE_GRACE_S:
-            r["state"], r["ended_at"] = "exited", r["gone_at"]
+            r["state"], r["ended_at"] = ("hibernated" if r.get("hibernating_at") else "exited"), r["gone_at"]
+
+
+def upsert(d, server, k, fields, now=None):
+    """Record one session as running now."""
+    now = now or time.time()
+    r = d["sessions"].get(k)
+    if not r:
+        r = d["sessions"][k] = {"first_seen": now}
+    r.update(fields)
+    r.update(state="live", server=server["key"], last_seen=now, gone_at=None, ended_at=None,
+             resuming_at=None, hibernating_at=None)
+    return r
 
 
 def settle(d, table, now=None):
     """Live records of tmux servers that are gone become `stopped`; dead servers are forgotten;
-    old `exited` records are dropped. Returns True if anything changed."""
+    old `exited` records are dropped. Returns the dropped records (their stashes can go)."""
     now = now or time.time()
-    changed = False
     dead = {k for k, s in d["servers"].items() if not (isinstance(s, dict) and server_alive(s, table))}
     for r in d["sessions"].values():
         if r["state"] == "live" and (r.get("server") in dead or r.get("server") not in d["servers"]):
-            r["state"], r["ended_at"] = "stopped", r.get("gone_at") or r.get("last_seen") or now
-            changed = True
+            r["state"] = "hibernated" if r.get("hibernating_at") else "stopped"
+            r["ended_at"] = r.get("gone_at") or r.get("last_seen") or now
     for k in dead:
         del d["servers"][k]
-        changed = True
-    before = len(d["sessions"])
-    d["sessions"] = prune(d["sessions"], now)
-    return changed or len(d["sessions"]) != before
+    kept = prune(d["sessions"], now)
+    dropped = [r for k, r in d["sessions"].items() if k not in kept]
+    d["sessions"] = kept
+    return dropped
 
 
 def prune(sessions, now):
@@ -211,8 +223,8 @@ def asleep(d, live_ids=()):
 
 
 def resumable(r):
-    """Why the session can't be resumed, or "" if it can."""
-    if not (r.get("files") and os.path.exists(r["files"])):
+    """Why the session can't be resumed, or "" if it can (from its stash, if need be)."""
+    if not (r.get("files") and os.path.exists(r["files"])) and not (r.get("stash") and stashmod.has_main(r)):
         return "its conversation file is gone"
     if not (r.get("cwd") and os.path.isdir(r["cwd"])):
         return f"its folder is gone: {r.get('cwd') or '?'}"
@@ -248,7 +260,18 @@ def release(d, k, at):
 
 
 def forget(d, k):
-    return d["sessions"].pop(k, None) is not None
+    """Drop a record and its stash."""
+    r = d["sessions"].pop(k, None)
+    if r and r.get("stash"):
+        stashmod.remove(r["kind"], r["id"])
+    return r is not None
+
+
+def hibernated(d, k, stash_path, now=None):
+    r = d["sessions"].get(k)
+    if r:
+        r.update(state="hibernated", ended_at=now or time.time(), stash=stash_path, hibernating_at=None,
+                 gone_at=None)
 
 
 class Recorder:
@@ -283,7 +306,9 @@ class Recorder:
             return False
         with self.roster.update() as d:
             observe(d, self.server, seen, self.disc.failed, now)
-            settle(d, table, now)
+            for r in settle(d, table, now):
+                if r.get("stash"):
+                    stashmod.remove(r["kind"], r["id"])
             self._pending = any(r["state"] == "live" and r.get("gone_at") and r.get("server") == self.server["key"]
                                 for r in d["sessions"].values())
         self._sig, self._written = sig, now
@@ -300,6 +325,8 @@ def to_agent(r):
             codex._rollouts.setdefault(r["id"], r["files"])
         elif r["kind"] == "grok":
             grok._dirs.setdefault(r["id"], r["files"])
+    if r.get("stash"):
+        r = dict(r, stash_size=stashmod.size(r["kind"], r["id"]))
     cwd = r.get("cwd") or ""
     idx = r.get("window_index")
     return Agent(kind=r["kind"], pid=0, session_id=r["id"], name=os.path.basename(cwd) or r["id"][:8], cwd=cwd,

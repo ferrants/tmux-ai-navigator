@@ -10,7 +10,8 @@
   tmux-ai-nav watch [--start|--stop]           notify when agents finish or need you
   tmux-ai-nav asleep [--json]                  sessions that stopped with tmux, ready to resume
   tmux-ai-nav resume ID [--client TTY]         resume one in a new tmux window (id or its start)
-  tmux-ai-nav forget ID                        drop one from the asleep list
+  tmux-ai-nav forget ID                        drop one from the asleep list (and its backup)
+  tmux-ai-nav hibernate --pane PANE            stop the idle agent in PANE, keeping it to resume
   tmux-ai-nav watch --test done|waiting        send a sample notification with your settings
   tmux-ai-nav demo                             run the picker on made-up sessions
 """
@@ -24,7 +25,7 @@ import sys
 import time
 from dataclasses import asdict
 
-from . import resume, roster, state, views
+from . import hibernate, resume, roster, state, stash, views
 from . import proc as procmod
 from .agents import Discovery, fmt_age, fmt_bytes, sort_agents
 from .extras import Extras
@@ -194,6 +195,12 @@ def cmd_ui(args):
         with rost.update() as d:
             roster.forget(d, roster.key(a.kind, a.session_id))
 
+    def hib(a):
+        try:
+            return f"hibernated: {hibernate.hibernate(disc, rost, a.pid, a.session_id)}"
+        except (hibernate.HibernateError, TmuxError) as e:
+            return str(e)
+
     choice, view = pick(lambda: disc.agents(current_session=current), here_pane=args.here,
                         toggle_later=disc.toggle_later, toggle_pin=disc.toggle_pin,
                         warning=lambda: disc.extras.error,
@@ -201,7 +208,8 @@ def cmd_ui(args):
                                                         "pane_id", None),
                         scopes=views.opener_scopes(current, name, cwd), back=back,
                         default_tab=opts["@ainav-default-tab"] or "all", memory=disc.memory,
-                        asleep=lambda: roster.load_asleep(rost), forget=forget, resumable=roster.resumable)
+                        asleep=lambda: roster.load_asleep(rost), forget=forget, resumable=roster.resumable,
+                        hibernate=hib)
     if choice is None:
         if args.origin:
             tmux.run("select-window", "-t", args.origin, check=False)
@@ -244,6 +252,12 @@ def resume_session(tmux, disc, rost, rec, client, fallback_session=None, cli=Fal
         why = roster.resumable(rec)
         if why:
             raise TmuxError(f"can't resume {name}: {why}")
+        notes = []
+        if rec.get("stash"):
+            try:
+                _, notes = stash.restore(rec)  # what the agent's cleanup removed meanwhile
+            except stash.StashError as e:
+                raise TmuxError(f"can't resume {name}: {e}")
         flags = tmux_option(tmux, resume.FLAG_OPTIONS.get(rec["kind"], ""))
         k = roster.key(rec["kind"], rec["id"])
         with rost.update() as d:
@@ -261,6 +275,11 @@ def resume_session(tmux, disc, rost, rec, client, fallback_session=None, cli=Fal
         except TmuxError:  # no client to switch (e.g. run from a script): it's open, that's enough
             if cli:
                 print(f"resumed in {rec.get('tmux_session') or sid} ({pane})")
+        for n in notes:
+            if cli:
+                print(f"tmux-ai-nav: {n}", file=sys.stderr)
+            else:
+                tmux.run("display-message", f"tmux-ai-nav: {n}", check=False)
     except (TmuxError, ValueError) as e:
         if cli:
             print(f"tmux-ai-nav: {e}", file=sys.stderr)
@@ -304,6 +323,20 @@ def cmd_resume(args):
     client = args.client if args.client and args.client in tmux.clients() else None
     current = tmux.client_format(client, "#{session_id}").strip() if client else None
     return resume_session(tmux, disc, rost, rec, client, current or None, cli=True)
+
+
+def cmd_hibernate(args):
+    tmux, disc, agent = pane_agent(args)
+    if not agent:
+        return 1
+    try:
+        title = hibernate.hibernate(disc, roster.Roster(disc.state.dir), agent.pid, agent.session_id)
+    except (hibernate.HibernateError, TmuxError) as e:
+        tmux.run("display-message", f"tmux-ai-nav: {e}", check=False)
+        print(f"tmux-ai-nav: {e}", file=sys.stderr)
+        return 1
+    tmux.run("display-message", f"hibernated: {title}", check=False)
+    return 0
 
 
 def cmd_forget(args):
@@ -437,7 +470,7 @@ def cmd_demo(args):
     data = demo.Demo()
     choice, _ = pick(data.agents, here_pane=data.here, toggle_later=data.toggle_later, summarize=data.summary,
                      toggle_pin=data.toggle_pin, scopes=views.opener_scopes(*data.opener), memory=args.memory,
-                     asleep=data.asleep, forget=data.forget)
+                     asleep=data.asleep, forget=data.forget, hibernate=data.hibernate)
     if choice is not None and choice.asleep:
         print(f"would resume {choice.title} in a new window in {choice.tmux_session}")
     elif choice is not None:
@@ -511,6 +544,10 @@ def main(argv=None):
     p = sub.add_parser("forget", help="drop a session from the asleep list")
     p.add_argument("id", help="session id, or enough of its start to be unique")
     p.set_defaults(func=cmd_forget)
+
+    p = sub.add_parser("hibernate", help="stop the idle agent in a pane, keeping it in the asleep tab")
+    p.add_argument("--pane", required=True)
+    p.set_defaults(func=cmd_hibernate)
 
     p = sub.add_parser("demo", help="run the picker on made-up sessions (no tmux needed)")
     p.add_argument("--memory", action="store_true", help="show the memory column, as @ainav-memory does")

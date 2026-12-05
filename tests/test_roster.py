@@ -349,3 +349,176 @@ class AsleepItemsTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StashTests(unittest.TestCase):
+    def setUp(self):
+        self.home = tempfile.mkdtemp()
+        self.base = tempfile.mkdtemp()
+        self.env = mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": os.path.join(self.home, "claude"),
+                                                "GROK_HOME": os.path.join(self.home, "grok")})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        proj = os.path.join(self.home, "claude", "projects", "-w")
+        os.makedirs(os.path.join(proj, "s1", "subagents"))
+        self.main = os.path.join(proj, "s1.jsonl")
+        with open(self.main, "w") as f:
+            f.write("line\n" * 100)
+        with open(os.path.join(proj, "s1", "subagents", "a.jsonl"), "w") as f:
+            f.write("sub\n")
+        self.rec = {"kind": "claude", "id": "s1", "cwd": "/w", "files": self.main}
+
+    def test_save_and_restore_what_was_removed(self):
+        from tmux_ai_navigator import stash
+        dest = stash.save(self.rec, self.base)
+        self.assertEqual(sorted(os.listdir(dest)), ["0-s1.jsonl", "1-s1", "manifest.json"])
+        self.assertGreater(stash.size("claude", "s1", self.base), 500)
+        self.assertTrue(stash.has_main(self.rec, self.base))
+        import shutil
+        os.remove(self.main)
+        shutil.rmtree(self.main[:-6])
+        done, notes = stash.restore(self.rec, self.base)
+        self.assertEqual(sorted(done), [self.main[:-6], self.main])
+        self.assertTrue(os.path.exists(os.path.join(self.main[:-6], "subagents", "a.jsonl")))
+        # an existing file is never overwritten; a smaller one is reported
+        with open(self.main, "w") as f:
+            f.write("short\n")
+        done, notes = stash.restore(self.rec, self.base)
+        self.assertEqual(done, [])
+        self.assertIn("smaller", notes[0])
+        with open(self.main) as f:
+            self.assertEqual(f.read(), "short\n")
+        stash.remove("claude", "s1", self.base)
+        self.assertIsNone(stash.manifest("claude", "s1", self.base))
+
+    def test_refuses_files_outside_the_agents_folder_and_symlinks(self):
+        from tmux_ai_navigator import stash
+        outside = os.path.join(tempfile.mkdtemp(), "s1.jsonl")
+        open(outside, "w").close()
+        with self.assertRaises(stash.StashError):
+            stash.save(dict(self.rec, files=outside), self.base)
+        link = os.path.join(os.path.dirname(self.main), "s2.jsonl")
+        os.symlink(outside, link)
+        with self.assertRaises(stash.StashError):
+            stash.save(dict(self.rec, id="s2", files=link), self.base)
+        with self.assertRaises(stash.StashError):
+            stash.save(dict(self.rec, id="../x"), self.base)
+        with self.assertRaises(stash.StashError):
+            stash.save(dict(self.rec, files=self.main + ".gone"), self.base)
+
+    def test_a_new_copy_replaces_the_old_one(self):
+        from tmux_ai_navigator import stash
+        stash.save(self.rec, self.base, now=1)
+        with open(self.main, "a") as f:
+            f.write("more\n")
+        dest = stash.save(self.rec, self.base, now=2)
+        self.assertEqual(stash.manifest("claude", "s1", self.base)["stashed_at"], 2)
+        self.assertEqual([n for n in os.listdir(os.path.dirname(dest)) if n != "s1"], [])  # no leftovers
+
+    def test_resumable_from_the_stash(self):
+        with mock.patch.object(roster.stashmod, "has_main", lambda r: True):
+            self.assertEqual(roster.resumable(dict(self.rec, files="/gone", cwd=self.home, stash="x")), "")
+        self.assertIn("gone", roster.resumable(dict(self.rec, files="/gone", cwd=self.home)))
+
+
+class HibernateRosterTests(unittest.TestCase):
+    def setUp(self):
+        self.d = {"servers": {}, "sessions": {}}
+
+    def test_interrupted_hibernation_still_ends_asleep(self):
+        roster.observe(self.d, SERVER, seen(agent("s1")), now=100)
+        self.d["sessions"]["claude:s1"]["hibernating_at"] = 101
+        roster.observe(self.d, SERVER, {}, now=105)
+        roster.observe(self.d, SERVER, {}, now=105 + roster.GONE_GRACE_S)
+        self.assertEqual(self.d["sessions"]["claude:s1"]["state"], "hibernated")
+        d = {"servers": {}, "sessions": {}}
+        roster.observe(d, SERVER, seen(agent("s1")), now=100)
+        d["sessions"]["claude:s1"]["hibernating_at"] = 101
+        roster.settle(d, Table({}), now=110)  # tmux went down too
+        self.assertEqual(d["sessions"]["claude:s1"]["state"], "hibernated")
+
+    def test_a_scan_from_before_the_hibernation_is_ignored(self):
+        roster.observe(self.d, SERVER, seen(agent("s1")), now=100)
+        roster.hibernated(self.d, "claude:s1", "/stash/s1", now=110)
+        roster.observe(self.d, SERVER, seen(agent("s1")), now=108)  # listed before it stopped
+        r = self.d["sessions"]["claude:s1"]
+        self.assertEqual((r["state"], r["stash"]), ("hibernated", "/stash/s1"))
+        roster.observe(self.d, SERVER, seen(agent("s1")), now=120)  # resumed by hand
+        self.assertEqual((r["state"], r["stash"]), ("live", "/stash/s1"))
+
+    def test_hibernated_records_are_kept_and_forget_drops_the_stash(self):
+        self.d["sessions"]["claude:h"] = {"kind": "claude", "id": "h", "state": "hibernated", "ended_at": 0,
+                                          "stash": "/x"}
+        self.d["sessions"]["claude:e"] = {"kind": "claude", "id": "e", "state": "exited", "ended_at": 0,
+                                          "stash": "/y"}
+        dropped = roster.settle(self.d, Table({}), now=10 ** 9)
+        self.assertEqual([r["id"] for r in dropped], ["e"])
+        self.assertIn("claude:h", self.d["sessions"])
+        with mock.patch.object(roster.stashmod, "remove") as rm:
+            self.assertTrue(roster.forget(self.d, "claude:h"))
+        rm.assert_called_once_with("claude", "h")
+
+
+class HibernateTests(unittest.TestCase):
+    def setUp(self):
+        self.procdir = tempfile.mkdtemp()
+        os.makedirs(os.path.join(self.procdir, "42"))
+        with open(os.path.join(self.procdir, "42", "stat"), "w") as f:
+            f.write("42 (claude) S 1 " + " ".join(["0"] * 17) + " 555 0 0\n")
+
+    def disc(self, *found):
+        class Disc:
+            proc = self.procdir
+            tmux = None
+            failed = set()
+
+            def agents(self, record_seen=True, strict=False):
+                return list(found)
+        return Disc()
+
+    def test_refusals(self):
+        from tmux_ai_navigator import hibernate
+        t = Table({42: "555"})
+        with mock.patch.object(roster, "files_for", lambda kind, sid: "/f"):
+            self.assertEqual(hibernate.check(agent("s1"), t), "")
+            self.assertIn("working", hibernate.check(Agent(**dict(vars(agent("s1")), status="busy")), t))
+            self.assertIn("waiting", hibernate.check(Agent(**dict(vars(agent("s1")), status="waiting")), t))
+            self.assertIn("guess", hibernate.check(agent("s1", verified=False), t))
+            self.assertIn("tmux", hibernate.check(agent("s1", pane=None), t))
+            self.assertIn("shells", hibernate.check(agent("s1", shells=[{"pid": 9}]), t))
+        with mock.patch.object(roster, "files_for", lambda kind, sid: None):
+            self.assertIn("saved", hibernate.check(agent("s1"), t))
+
+    def test_hibernate_stashes_stops_and_records(self):
+        from tmux_ai_navigator import hibernate
+        rost = roster.Roster(tempfile.mkdtemp())
+        killed = []
+
+        def kill(pid, sig):
+            killed.append((pid, sig))
+            os.remove(os.path.join(self.procdir, "42", "stat"))  # it exits
+
+        saves = []
+        with mock.patch.object(roster, "files_for", lambda kind, sid: "/f"), \
+                mock.patch.object(roster, "this_server", lambda tmux, table: SERVER), \
+                mock.patch.object(hibernate.stash, "save", lambda rec: saves.append(rec["state"]) or "/stash/s1"):
+            title = hibernate.hibernate(self.disc(agent("s1")), rost, 42, "s1", kill=kill)
+        self.assertEqual(title, "Fix it")
+        self.assertEqual(killed, [(42, 15)])
+        self.assertEqual(saves, ["live", "hibernated"])  # a safety copy, then the final one
+        r = rost.read()["sessions"]["claude:s1"]
+        self.assertEqual((r["state"], r["stash"], r["hibernating_at"]), ("hibernated", "/stash/s1", None))
+
+    def test_an_agent_that_wont_stop_is_left_running(self):
+        from tmux_ai_navigator import hibernate
+        rost = roster.Roster(tempfile.mkdtemp())
+        with mock.patch.object(roster, "files_for", lambda kind, sid: "/f"), \
+                mock.patch.object(roster, "this_server", lambda tmux, table: SERVER), \
+                mock.patch.object(hibernate.stash, "save", lambda rec: "/stash/s1"):
+            with self.assertRaises(hibernate.HibernateError) as e:
+                hibernate.hibernate(self.disc(agent("s1")), rost, 42, "s1", kill=lambda p, s: None, timeout=0.3)
+            self.assertIn("didn't stop", str(e.exception))
+            r = rost.read()["sessions"]["claude:s1"]
+            self.assertEqual((r["state"], r["hibernating_at"]), ("live", None))
+            with self.assertRaises(hibernate.HibernateError):  # gone, or a different session now
+                hibernate.hibernate(self.disc(agent("s2")), rost, 42, "s1", kill=lambda p, s: None)

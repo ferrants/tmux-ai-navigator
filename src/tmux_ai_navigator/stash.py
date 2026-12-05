@@ -1,0 +1,171 @@
+"""Copies of hibernated sessions' conversation files, so the agents' own cleanup can't take
+them (Claude deletes transcripts after `cleanupPeriodDays`, grok idle sessions after
+`storage.cleanup_ttl_days`; Codex rollouts get archived or deleted by hand).
+
+~/.local/share/tmux-ai-navigator/stash/<kind>/<session id>/
+  manifest.json   {kind, id, stashed_at, items: [{name, src, dir, size}]}
+  <name>...       the copies
+
+What gets copied: Claude's transcript and the folder next to it with the same name
+(subagent transcripts, tool results), Codex's rollout file, grok's session folder. Only paths
+inside the agent's own data folder, and symlinks are copied as links, never followed.
+
+A new copy is made next to the old one and swapped in when complete, so a failed copy leaves
+the previous one. Restoring puts back only what's missing; a file that exists is left alone
+(the agent's copy is the one it was using) and reported if it's smaller than the backup.
+"""
+import json
+import os
+import shutil
+import time
+
+from . import claude, codex, grok
+
+
+class StashError(Exception):
+    pass
+
+
+def base_dir():
+    data = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+    return os.path.join(data, "tmux-ai-navigator", "stash")
+
+
+def roots(kind):
+    """Where each agent keeps conversations: stashing anything else is refused."""
+    if kind == "claude":
+        return [os.path.join(claude.config_dir(), "projects")]
+    if kind == "codex":
+        return [os.path.join(codex.home(), "sessions"), os.path.join(codex.home(), "archived_sessions")]
+    if kind == "grok":
+        return [os.path.join(grok.home(), "sessions")]
+    return []
+
+
+def inside(path, kind):
+    real = os.path.realpath(path)
+    return any(real.startswith(os.path.realpath(r) + os.sep) for r in roots(kind))
+
+
+def sources(rec):
+    """The paths to copy for a record: [path]."""
+    main = rec.get("files")
+    if not main:
+        raise StashError("no conversation file is known for it")
+    if not os.path.exists(main):
+        raise StashError(f"its conversation file is gone: {main}")
+    if os.path.islink(main) or not inside(main, rec["kind"]):
+        raise StashError(f"won't copy {main}: it isn't in {rec['kind']}'s own folder")
+    out = [main]
+    if rec["kind"] == "claude":
+        side = main[:-len(".jsonl")] if main.endswith(".jsonl") else ""
+        if side and os.path.isdir(side) and not os.path.islink(side):
+            out.append(side)
+    return out
+
+
+def path(kind, session_id, base=None):
+    if not session_id or "/" in session_id or session_id in (".", ".."):
+        raise StashError(f"odd session id: {session_id!r}")
+    return os.path.join(base or base_dir(), kind, session_id)
+
+
+def tree_size(p):
+    if os.path.isfile(p) or os.path.islink(p):
+        return os.lstat(p).st_size
+    total = 0
+    for d, _, files in os.walk(p):
+        for f in files:
+            try:
+                total += os.lstat(os.path.join(d, f)).st_size
+            except OSError:
+                pass
+    return total
+
+
+def save(rec, base=None, now=None):
+    """Copy the record's files into its stash (replacing an older copy). Returns the path."""
+    srcs = sources(rec)
+    dest = path(rec["kind"], rec["id"], base)
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    tmp = f"{dest}.new-{os.getpid()}"
+    shutil.rmtree(tmp, ignore_errors=True)
+    os.makedirs(tmp, mode=0o700)
+    items = []
+    try:
+        for i, src in enumerate(srcs):
+            name = f"{i}-{os.path.basename(src.rstrip(os.sep))}"
+            target = os.path.join(tmp, name)
+            if os.path.isdir(src):
+                shutil.copytree(src, target, symlinks=True)
+            else:
+                shutil.copy2(src, target)
+            items.append({"name": name, "src": src, "dir": os.path.isdir(src), "size": tree_size(target)})
+        with open(os.path.join(tmp, "manifest.json"), "w") as f:
+            json.dump({"kind": rec["kind"], "id": rec["id"], "cwd": rec.get("cwd"),
+                       "stashed_at": now or time.time(), "items": items}, f)
+    except (OSError, shutil.Error) as e:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise StashError(f"couldn't copy it: {e}")
+    old = f"{dest}.old-{os.getpid()}"
+    if os.path.exists(dest):
+        os.replace(dest, old)
+    os.replace(tmp, dest)
+    shutil.rmtree(old, ignore_errors=True)
+    return dest
+
+
+def manifest(kind, session_id, base=None):
+    try:
+        with open(os.path.join(path(kind, session_id, base), "manifest.json")) as f:
+            m = json.load(f)
+    except (OSError, ValueError, StashError):
+        return None
+    if not (isinstance(m, dict) and isinstance(m.get("items"), list)):
+        return None
+    return m
+
+
+def size(kind, session_id, base=None):
+    m = manifest(kind, session_id, base)
+    return sum(i.get("size") or 0 for i in m["items"]) if m else 0
+
+
+def has_main(rec, base=None):
+    """Does the stash hold the record's main conversation file?"""
+    m = manifest(rec["kind"], rec["id"], base)
+    return bool(m and any(i.get("src") == rec.get("files") for i in m["items"]))
+
+
+def restore(rec, base=None):
+    """Put back what the agent lost. Returns (restored paths, notes about files left alone)."""
+    m = manifest(rec["kind"], rec["id"], base)
+    if not m:
+        return [], []
+    d = path(rec["kind"], rec["id"], base)
+    done, notes = [], []
+    for item in m["items"]:
+        src, copy = item.get("src"), os.path.join(d, str(item.get("name")))
+        if not (isinstance(src, str) and os.path.exists(copy)) or not inside(src, rec["kind"]):
+            continue
+        if os.path.lexists(src):
+            if not item.get("dir") and os.path.isfile(src) and os.path.getsize(src) < os.path.getsize(copy):
+                notes.append(f"{src} is smaller than its backup; kept the existing file")
+            continue
+        try:
+            os.makedirs(os.path.dirname(src), exist_ok=True)
+            if item.get("dir"):
+                shutil.copytree(copy, src, symlinks=True)
+            else:
+                shutil.copy2(copy, src)
+            done.append(src)
+        except (OSError, shutil.Error) as e:
+            raise StashError(f"couldn't put back {src}: {e}")
+    return done, notes
+
+
+def remove(kind, session_id, base=None):
+    try:
+        shutil.rmtree(path(kind, session_id, base))
+    except (OSError, StashError):
+        pass

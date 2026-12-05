@@ -167,6 +167,20 @@ class Demo:
     def asleep(self):
         return list(self.sleeping)
 
+    def hibernate(self, agent):
+        if agent.status != "idle":
+            return f"not hibernating {agent.title}: it's {agent.state_label}"
+        self.list = [a for a in self.list if a.session_id != agent.session_id]
+        rec = {"kind": agent.kind, "id": agent.session_id, "cwd": agent.cwd, "title": agent.title,
+               "state": "hibernated", "tmux_session": agent.tmux_session, "window_name": agent.window_label,
+               "ended_at": time.time(), "stash": "demo", "stash_size": 3 * 2 ** 20}
+        z = Agent(kind=agent.kind, pid=0, session_id=agent.session_id, name=agent.name, cwd=agent.cwd,
+                  status="asleep", since=rec["ended_at"], tmux_session=agent.tmux_session,
+                  window_name=rec["window_name"], title=agent.title, asleep=rec)
+        z.summary = agent.summary
+        self.sleeping.append(z)
+        return f"hibernated: {agent.title}"
+
     def forget(self, agent):
         self.sleeping = [a for a in self.sleeping if a.session_id != agent.session_id]
 
