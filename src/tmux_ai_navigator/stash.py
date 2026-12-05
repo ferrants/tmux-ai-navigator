@@ -19,6 +19,7 @@ import json
 import os
 import shutil
 import stat
+import sys
 import time
 
 from . import claude, codex, grok
@@ -85,6 +86,22 @@ def tree_size(p):
     return total
 
 
+def rmtree(p):
+    """Remove a copy, including read-only folders in it (copies keep the originals' modes)."""
+    def fix(func, path, _):
+        try:
+            os.chmod(os.path.dirname(path), 0o700)
+            if os.path.isdir(path) and not os.path.islink(path):
+                os.chmod(path, 0o700)
+            func(path)
+        except OSError:
+            pass
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(p, onexc=fix)
+    else:
+        shutil.rmtree(p, onerror=fix)
+
+
 def generations(d):
     """Complete copies in a stash folder, newest first: g-<time ns> folders with a manifest
     (written last, so a copy that was cut short has none)."""
@@ -134,7 +151,7 @@ def save(rec, base=None, now=None):
                        "stashed_at": now or time.time(), "items": items}, f)
         os.rename(tmp, gen)
     except (OSError, shutil.Error) as e:
-        shutil.rmtree(tmp, ignore_errors=True)
+        rmtree(tmp)
         raise StashError(f"couldn't copy it: {e}")
     mine = int(os.path.basename(gen)[2:])
     for n in os.listdir(dest):
@@ -142,7 +159,7 @@ def save(rec, base=None, now=None):
         older = n.startswith("g-") and n[2:].isdigit() and int(n[2:]) < mine
         abandoned = n.endswith(".tmp") and stale(p)  # a copy that was cut short long ago
         if older or abandoned:
-            shutil.rmtree(p, ignore_errors=True)
+            rmtree(p)
     return dest
 
 
@@ -192,11 +209,19 @@ def put_back(copy, dest, done, notes):
         if os.path.islink(dest) or (os.path.lexists(dest) and not os.path.isdir(dest)):
             notes.append(f"{dest} isn't a plain folder any more; left it alone")  # never write through a link
             return
+        made = False
         if not os.path.lexists(dest):
-            os.mkdir(dest, 0o700)
-            os.chmod(dest, stat.S_IMODE(os.stat(copy).st_mode))  # as it was, not as the umask says
+            try:
+                os.mkdir(dest, 0o700)
+                made = True
+            except FileExistsError:  # made meanwhile: fine if it's a real folder
+                if os.path.islink(dest) or not os.path.isdir(dest):
+                    notes.append(f"{dest} isn't a plain folder any more; left it alone")
+                    return
         for n in sorted(os.listdir(copy)):
             put_back(os.path.join(copy, n), os.path.join(dest, n), done, notes)
+        if made:  # as it was, not as the umask says; last, in case that's read-only
+            os.chmod(dest, stat.S_IMODE(os.stat(copy).st_mode))
         return
     if os.path.lexists(dest):
         if os.path.isfile(dest) and not os.path.islink(dest) and os.path.getsize(dest) < os.path.getsize(copy):
@@ -210,6 +235,11 @@ def put_back(copy, dest, done, notes):
         except FileExistsError:
             notes.append(f"{dest} appeared while restoring; kept it")
             return
+        except OSError:  # no hard links here (exFAT, some network filesystems): check, then rename
+            if os.path.lexists(dest):
+                notes.append(f"{dest} appeared while restoring; kept it")
+                return
+            os.rename(tmp, dest)
     finally:
         try:
             os.remove(tmp)
@@ -238,6 +268,8 @@ def restore(rec, base=None):
 
 def remove(kind, session_id, base=None):
     try:
-        shutil.rmtree(path(kind, session_id, base))
-    except (OSError, StashError):
-        pass
+        d = path(kind, session_id, base)
+    except StashError:
+        return
+    if os.path.isdir(d):
+        rmtree(d)

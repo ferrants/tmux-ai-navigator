@@ -402,6 +402,18 @@ class StashTests(unittest.TestCase):
         sh.rmtree(side)
         stash.restore(self.rec, self.base)
         self.assertEqual(os.stat(os.path.join(side, "subagents")).st_mode & 0o777, 0o700)
+        os.chmod(os.path.join(side, "subagents"), 0o500)  # read-only: still restored, mode last
+        stash.save(self.rec, self.base)
+        os.chmod(os.path.join(side, "subagents"), 0o700)
+        sh.rmtree(side)
+        stash.restore(self.rec, self.base)
+        self.assertTrue(os.path.exists(os.path.join(side, "subagents", "a.jsonl")))
+        self.assertEqual(os.stat(os.path.join(side, "subagents")).st_mode & 0o777, 0o500)
+        os.chmod(os.path.join(side, "subagents"), 0o700)
+        os.remove(self.main)
+        with mock.patch.object(os, "link", side_effect=PermissionError("no hard links")):
+            done, _ = stash.restore(self.rec, self.base)  # falls back to rename
+        self.assertEqual(done, [self.main])
         elsewhere = tempfile.mkdtemp()
         sh.rmtree(os.path.join(side, "subagents"))
         os.symlink(elsewhere, os.path.join(side, "subagents"))
