@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.2.0
+
 - Bringing sessions back: the watcher keeps a list of the agent sessions running in tmux, and
   the ones that were running when tmux stopped (a reboot, `kill-server`) show up in the
   picker's new **asleep** tab. `enter` resumes one in a new window in its old tmux session and
