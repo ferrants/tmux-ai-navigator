@@ -18,11 +18,21 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "src"))
 
-from tmux_ai_navigator import proc  # noqa: E402
+from tmux_ai_navigator import proc, stash  # noqa: E402
 from tmux_ai_navigator.cli import main  # noqa: E402
 from tmux_ai_navigator.tmux import Tmux  # noqa: E402
 
 SOCK = f"ainav-test-{os.getpid()}"
+
+
+def kill_server(sock, env=None):
+    """Stop a test server and remove its socket file, which tmux leaves behind."""
+    subprocess.run(["tmux", "-L", sock, "kill-server"], capture_output=True, env=env)
+    tmpdir = (env or os.environ).get("TMUX_TMPDIR") or "/tmp"
+    try:
+        os.remove(os.path.join(tmpdir, f"tmux-{os.getuid()}", sock))
+    except OSError:
+        pass
 
 
 def pty_command(cmd):
@@ -84,7 +94,7 @@ class TmuxIntegration(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        subprocess.run(["tmux", "-L", SOCK, "kill-server"], capture_output=True)
+        kill_server(SOCK)
 
     def run_cli(self, *args):
         from io import StringIO
@@ -434,7 +444,7 @@ class ResumeIntegration(unittest.TestCase):
 
     def setUp(self):
         self.sock = f"ainav-resume-{os.getpid()}-{self._testMethodName[5:20]}"
-        tmp = tempfile.mkdtemp()
+        tmp = self.tmp = tempfile.mkdtemp()
         self.config = os.path.join(tmp, "claude")
         self.work = os.path.join(tmp, "my project")
         self.bin = os.path.join(tmp, "bin")
@@ -455,7 +465,8 @@ class ResumeIntegration(unittest.TestCase):
         self.env.pop("TMUX", None)
 
     def tearDown(self):
-        subprocess.run(["tmux", "-L", self.sock, "kill-server"], capture_output=True, env=self.env)
+        kill_server(self.sock, self.env)
+        stash.rmtree(self.tmp)
 
     def tmux(self, *args):
         return subprocess.run(["tmux", "-L", self.sock, *args], capture_output=True, text=True,
