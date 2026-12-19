@@ -11,7 +11,10 @@ from . import codex, grok
 from . import proc as procmod
 from .tmux import SEP, TmuxError
 
-COMMANDS = {"claude": ["claude", "--resume"], "codex": ["codex", "resume"], "grok": ["grok", "--resume"]}
+# (before the user's flags, after them): the id goes right after the resume option, so the
+# flags can't come between them (`claude --resume --flag <id>` would resume "--flag")
+COMMANDS = {"claude": (["claude"], ["--resume"]), "codex": (["codex", "resume"], []),
+            "grok": (["grok"], ["--resume"])}
 FLAG_OPTIONS = {k: f"@ainav-resume-{k}-flags" for k in COMMANDS}
 
 
@@ -20,10 +23,11 @@ def command(rec, flags=""):
     base = COMMANDS.get(rec["kind"])
     if not base:
         raise ValueError(f"don't know how to resume a {rec['kind']} session")
-    parts = [shlex.quote(p) for p in base]
+    before, after = base
+    parts = [shlex.quote(p) for p in before]
     if flags.strip():
         parts.append(flags.strip())  # the user's own option, as they wrote it
-    parts.append(shlex.quote(rec["id"]))
+    parts += [shlex.quote(p) for p in after + [rec["id"]]]
     return f"cd -- {shlex.quote(rec['cwd'])} && " + " ".join(parts)
 
 

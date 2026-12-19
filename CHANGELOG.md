@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Fix: resuming with `@ainav-resume-claude-flags` (or grok's) typed the flags between `--resume`
+  and the session id, so Claude tried to resume the flag. The flags now go first:
+  `claude --dangerously-skip-permissions --resume <id>`.
+
 ## 0.2.0
 
 - Bringing sessions back: the watcher keeps a list of the agent sessions running in tmux, and

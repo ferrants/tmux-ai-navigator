@@ -269,6 +269,11 @@ class ResumeTests(unittest.TestCase):
         self.assertEqual(resume.command(r), "cd -- '/home/me/my app' && claude --resume abc-1")
         self.assertEqual(resume.command(dict(r, kind="codex"), "--search"),
                          "cd -- '/home/me/my app' && codex resume --search abc-1")
+        # the flags go before the resume option, never between it and the id
+        self.assertEqual(resume.command(r, "--dangerously-skip-permissions"),
+                         "cd -- '/home/me/my app' && claude --dangerously-skip-permissions --resume abc-1")
+        self.assertEqual(resume.command(dict(r, kind="grok"), "--model x"),
+                         "cd -- '/home/me/my app' && grok --model x --resume abc-1")
         self.assertEqual(resume.command(dict(r, kind="grok", id="x;rm")),
                          "cd -- '/home/me/my app' && grok --resume 'x;rm'")
         with self.assertRaises(ValueError):
